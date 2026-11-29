@@ -18,6 +18,7 @@ interface BuildNormaFlowInput {
   idNorma: string;
   trigger: "backfill" | "resume";
   startFromStage?: PipelineStage;
+  endAtStage?: PipelineStage;
 }
 
 function safeJobIdPart(value: string): string {
@@ -83,10 +84,41 @@ function buildIndexNode(
 
 export function buildNormaFlow(input: BuildNormaFlowInput): FlowJob {
   const stage = input.startFromStage ?? "sync";
+  const endStage = input.endAtStage ?? "index";
   const data: NormaStageJobData = {
     id_norma: input.idNorma,
     trigger: input.trigger,
   };
+
+  const stageIndex = PIPELINE_STAGE_ORDER.indexOf(stage);
+  const endStageIndex = PIPELINE_STAGE_ORDER.indexOf(endStage);
+  if (stageIndex < 0 || endStageIndex < 0) {
+    throw new Error(`Invalid stage range start=${stage} end=${endStage}`);
+  }
+  if (stageIndex > endStageIndex) {
+    throw new Error(`Invalid stage range start=${stage} end=${endStage}`);
+  }
+
+  if (endStage === "sync") {
+    return buildSyncNode(data);
+  }
+
+  if (endStage === "build_units") {
+    if (stage === "sync") {
+      return buildUnitsNode(data, true);
+    }
+    return buildUnitsNode(data, false);
+  }
+
+  if (endStage === "build_chunks") {
+    if (stage === "sync") {
+      return buildChunksNode(data, true, true);
+    }
+    if (stage === "build_units") {
+      return buildChunksNode(data, true, false);
+    }
+    return buildChunksNode(data, false, false);
+  }
 
   if (stage === "sync") {
     return buildIndexNode(data, true, true, true);

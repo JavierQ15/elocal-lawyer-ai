@@ -24,6 +24,24 @@ export interface BuildRagFilterInput {
   territorios?: string[];
   mode: RagSearchMode;
   includePreambulo: boolean;
+  extraMust?: Schemas["Condition"][];
+  extraShould?: Schemas["Condition"][];
+  extraMustNot?: Schemas["Condition"][];
+}
+
+export interface RagResultEnrichedMeta {
+  has_enriched_metadata: boolean;
+  entities: {
+    laws: string[];
+    diseases: string[];
+    organizations: string[];
+  };
+  topics: string[];
+  keywords: string[];
+  content_type: string | null;
+  is_general: boolean | null;
+  specific_conditions: string[];
+  relevance_score: number | null;
 }
 
 export interface RagResultMeta {
@@ -42,11 +60,13 @@ export interface RagResultMeta {
   url_html_consolidada: string | null;
   url_eli: string | null;
   tags: string[];
+  enriched: RagResultEnrichedMeta | null;
 }
 
 export interface RagVectorHit {
   idChunk: string;
   score: number;
+  vectorScore: number;
   text: string;
   meta: RagResultMeta;
 }
@@ -60,6 +80,9 @@ export interface RagVectorSearchInput {
   topK: number;
   minScore: number;
   includePreambulo: boolean;
+  extraMust?: Schemas["Condition"][];
+  extraShould?: Schemas["Condition"][];
+  extraMustNot?: Schemas["Condition"][];
 }
 
 export interface RagVectorSearchOutput {
@@ -89,6 +112,35 @@ function asStringArray(value: unknown): string[] {
     return [];
   }
   return value.map(asString).filter((item): item is string => item !== null);
+}
+
+function asNumber(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+  if (typeof value === "string") {
+    const parsed = Number.parseFloat(value);
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+  return null;
+}
+
+function asBoolean(value: unknown): boolean | null {
+  if (typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === "true" || normalized === "1" || normalized === "yes") {
+      return true;
+    }
+    if (normalized === "false" || normalized === "0" || normalized === "no") {
+      return false;
+    }
+  }
+  return null;
 }
 
 function toIsoDate(value: unknown, treatInfiniteAsNull = false): string | null {
@@ -208,8 +260,19 @@ export function buildRagFilter(input: BuildRagFilterInput): Schemas["Filter"] {
       any: allowedUnitTypes,
     },
   });
+  const filter: Schemas["Filter"] = { must };
 
-  return { must };
+  if (input.extraMust && input.extraMust.length > 0) {
+    filter.must = [...must, ...input.extraMust];
+  }
+  if (input.extraShould && input.extraShould.length > 0) {
+    filter.should = [...input.extraShould];
+  }
+  if (input.extraMustNot && input.extraMustNot.length > 0) {
+    filter.must_not = [...input.extraMustNot];
+  }
+
+  return filter;
 }
 
 function calculateModeBoost(mode: RagSearchMode, payload: Record<string, unknown>): number {
@@ -261,10 +324,12 @@ function normalizeScoredPoint(point: Schemas["ScoredPoint"], mode: RagSearchMode
   }
 
   const boostedScore = point.score + calculateModeBoost(mode, payload);
+  const sourceChunkId = asString(payload.chunk_id) ?? (typeof point.id === "string" ? point.id : String(point.id));
 
   return {
-    idChunk: typeof point.id === "string" ? point.id : String(point.id),
+    idChunk: sourceChunkId,
     score: boostedScore,
+    vectorScore: point.score,
     text,
     meta: {
       id_unidad: asString(payload.id_unidad),
@@ -282,6 +347,20 @@ function normalizeScoredPoint(point: Schemas["ScoredPoint"], mode: RagSearchMode
       url_html_consolidada: asString(payload.url_html_consolidada),
       url_eli: asString(payload.url_eli),
       tags: asStringArray(payload.tags),
+      enriched: {
+        has_enriched_metadata: asBoolean(payload.has_enriched_metadata) ?? false,
+        entities: {
+          laws: asStringArray(payload.entities_laws),
+          diseases: asStringArray(payload.entities_diseases),
+          organizations: asStringArray(payload.entities_organizations),
+        },
+        topics: asStringArray(payload.topics),
+        keywords: asStringArray(payload.keywords),
+        content_type: asString(payload.content_type),
+        is_general: asBoolean(payload.is_general),
+        specific_conditions: asStringArray(payload.specific_conditions),
+        relevance_score: asNumber(payload.relevance_score),
+      },
     },
   };
 }
@@ -305,6 +384,9 @@ export class QdrantRagClient {
       territorios: input.territorios,
       mode: input.mode,
       includePreambulo: input.includePreambulo,
+      extraMust: input.extraMust,
+      extraShould: input.extraShould,
+      extraMustNot: input.extraMustNot,
     });
 
     const requestLimit = Math.min(

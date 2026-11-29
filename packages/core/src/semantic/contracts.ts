@@ -91,6 +91,57 @@ export interface ChunkSemanticoMetadata {
   tags: string[];
 }
 
+export type ChunkEnrichedContentType =
+  | "normativa"
+  | "procedimiento"
+  | "definicion"
+  | "derecho"
+  | "obligacion";
+
+export interface ChunkSemanticoMetadataEnriched {
+  chunk_id: string;
+  texto_hash: string;
+  entities: {
+    laws: string[];
+    articles: string[];
+    organizations: string[];
+    locations: string[];
+    diseases: string[];
+    person_roles: string[];
+    boe_ids: string[];
+    percentages: string[];
+    deadlines: string[];
+    amounts: string[];
+  };
+  keywords: string[];
+  topics: string[];
+  legal_concepts: string[];
+  content_type: ChunkEnrichedContentType;
+  scope_tags: string[];
+  relevance_score: number;
+  quality: {
+    passed: boolean;
+    warnings: string[];
+    validator_version: string;
+  };
+  extraction: {
+    version: string;
+    route: "local" | "api";
+    model: string;
+    latency_ms: number;
+    attempts: number;
+    raw_response: string;
+    parse_error: string | null;
+  };
+  extraction_debug?: {
+    raw_response: string;
+    parse_error: string | null;
+    prompt_hash: string | null;
+    output_json: Record<string, unknown> | null;
+  };
+  extracted_at: Date;
+}
+
 export interface ChunkSemanticoDoc {
   _id: string;
   id_unidad: string;
@@ -105,6 +156,7 @@ export interface ChunkSemanticoDoc {
     overlap: number;
   };
   metadata: ChunkSemanticoMetadata;
+  metadata_enriched?: ChunkSemanticoMetadataEnriched;
   created_at: Date;
   last_seen_at: Date;
 }

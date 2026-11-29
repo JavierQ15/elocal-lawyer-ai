@@ -1,4 +1,4 @@
-import "dotenv/config";
+import "@boe/core/env/bootstrap";
 import { createLogger } from "@boe/core/logger";
 import { loadConfig } from "@boe/core/config";
 import { createMongoContext } from "@boe/core/db/mongo";
@@ -67,4 +67,5 @@ main().catch((error) => {
   console.error(message);
   process.exitCode = 1;
 });
+
 

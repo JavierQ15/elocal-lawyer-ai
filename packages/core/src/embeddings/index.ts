@@ -2,6 +2,8 @@ export interface Embedder {
   embed(text: string): Promise<number[]>;
 }
 
+import { getLocalEmbeddingsUrlsFromEnv } from "../llm/endpoints";
+
 type EmbeddingsProvider = "local" | "openai";
 type FallbackProvider = "none" | "openai";
 
@@ -10,7 +12,7 @@ interface EmbeddingsConfig {
   fallbackProvider: FallbackProvider;
   model: string;
   timeoutMs: number;
-  localUrl: string;
+  localUrls: string[];
   openaiApiKey: string | null;
   openaiBaseUrl: string;
   openaiModel: string;
@@ -95,18 +97,26 @@ function extractEmbeddingFromPayload(payload: unknown): number[] {
 }
 
 class LocalEmbedder implements Embedder {
+  private cursor = 0;
+
   constructor(
-    private readonly url: string,
+    private readonly urls: string[],
     private readonly model: string,
     private readonly timeoutMs: number,
   ) {}
 
-  private async embedWithBody(payload: Record<string, unknown>): Promise<number[] | null> {
+  private nextStartIndex(): number {
+    const index = this.cursor % this.urls.length;
+    this.cursor = (this.cursor + 1) % Number.MAX_SAFE_INTEGER;
+    return index;
+  }
+
+  private async embedWithBody(url: string, payload: Record<string, unknown>): Promise<number[] | null> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
 
     try {
-      const response = await fetch(this.url, {
+      const response = await fetch(url, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -131,20 +141,30 @@ class LocalEmbedder implements Embedder {
   }
 
   async embed(text: string): Promise<number[]> {
-    const openAiShape = await this.embedWithBody({
-      model: this.model,
-      input: text,
-    });
-    if (openAiShape) {
-      return openAiShape;
+    if (this.urls.length === 0) {
+      throw new Error("No local embeddings endpoints configured");
     }
 
-    const ollamaShape = await this.embedWithBody({
-      model: this.model,
-      prompt: text,
-    });
-    if (ollamaShape) {
-      return ollamaShape;
+    const startIndex = this.nextStartIndex();
+
+    for (let offset = 0; offset < this.urls.length; offset += 1) {
+      const url = this.urls[(startIndex + offset) % this.urls.length] as string;
+
+      const openAiShape = await this.embedWithBody(url, {
+        model: this.model,
+        input: text,
+      });
+      if (openAiShape) {
+        return openAiShape;
+      }
+
+      const ollamaShape = await this.embedWithBody(url, {
+        model: this.model,
+        prompt: text,
+      });
+      if (ollamaShape) {
+        return ollamaShape;
+      }
     }
 
     throw new Error("Local embedder failed for both supported payload shapes");
@@ -213,7 +233,7 @@ function loadEmbeddingsConfig(): EmbeddingsConfig {
     fallbackProvider: parseEnumEnv("EMBEDDINGS_FALLBACK_PROVIDER", ["none", "openai"], "none"),
     model: process.env.EMBEDDINGS_MODEL ?? "bge-m3",
     timeoutMs: parseIntegerEnv("EMBEDDINGS_TIMEOUT_MS", 10000),
-    localUrl: process.env.LOCAL_EMBEDDINGS_URL ?? "http://127.0.0.1:11434/api/embeddings",
+    localUrls: getLocalEmbeddingsUrlsFromEnv(),
     openaiApiKey: process.env.OPENAI_API_KEY ?? null,
     openaiBaseUrl: process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1",
     openaiModel: process.env.OPENAI_EMBEDDINGS_MODEL ?? "text-embedding-3-large",
@@ -240,7 +260,7 @@ export function createEmbedderFromEnv(): Embedder {
     return openaiEmbedder;
   }
 
-  const primary = new LocalEmbedder(config.localUrl, config.model, config.timeoutMs);
+  const primary = new LocalEmbedder(config.localUrls, config.model, config.timeoutMs);
   const fallback = config.fallbackProvider === "openai" ? openaiEmbedder : null;
 
   if (config.fallbackProvider === "openai" && !fallback) {

@@ -1,4 +1,4 @@
-import "dotenv/config";
+import "@boe/core/env/bootstrap";
 import Fastify, { type FastifyInstance } from "fastify";
 import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
@@ -37,6 +37,11 @@ interface ApiConfig {
   ragLlmTemperature: number;
   answerTopUnidades: number;
   answerMaxUnidadChars: number;
+  hybridSearchEnabled: boolean;
+  hybridSearchRerank: boolean;
+  hybridQueryExpansionEnabled: boolean;
+  hybridSearchFetchMultiplier: number;
+  ragDebugMode: boolean;
 }
 
 interface BuildServerDependencies {
@@ -72,6 +77,22 @@ function parseFloatEnv(name: string, defaultValue: number): number {
     throw new Error(`ENV ${name} must be a number. Received: ${raw}`);
   }
   return parsed;
+}
+
+function parseBooleanEnv(name: string, defaultValue: boolean): boolean {
+  const raw = process.env[name];
+  if (!raw) {
+    return defaultValue;
+  }
+
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "1" || normalized === "true" || normalized === "yes") {
+    return true;
+  }
+  if (normalized === "0" || normalized === "false" || normalized === "no") {
+    return false;
+  }
+  throw new Error(`ENV ${name} must be a boolean-like value (true/false/1/0). Received: ${raw}`);
 }
 
 function parseCsvEnv(name: string, defaultValue: string): string[] {
@@ -126,6 +147,11 @@ export function loadApiConfigFromEnv(): ApiConfig {
     ragLlmTemperature: parseFloatEnv("RAG_LLM_TEMPERATURE", 0.1),
     answerTopUnidades: parseIntegerEnv("RAG_ANSWER_TOP_UNIDADES", 5),
     answerMaxUnidadChars: parseIntegerEnv("RAG_ANSWER_MAX_UNIDAD_CHARS", 6000),
+    hybridSearchEnabled: parseBooleanEnv("HYBRID_SEARCH_ENABLED", true),
+    hybridSearchRerank: parseBooleanEnv("HYBRID_SEARCH_RERANK", true),
+    hybridQueryExpansionEnabled: parseBooleanEnv("HYBRID_QUERY_EXPANSION_ENABLED", true),
+    hybridSearchFetchMultiplier: parseIntegerEnv("HYBRID_SEARCH_FETCH_MULTIPLIER", 3),
+    ragDebugMode: parseBooleanEnv("RAG_DEBUG_MODE", false),
   };
 }
 
@@ -307,6 +333,7 @@ export async function buildServer(
       timeoutMs: config.ragLlmTimeoutMs,
       temperature: config.ragLlmTemperature,
     });
+  const queryExpansionModel = config.hybridQueryExpansionEnabled ? answerModel : undefined;
 
   await registerRagRoutes(app, {
     embedder,
@@ -314,6 +341,14 @@ export async function buildServer(
     unidadStore,
     territorioStore,
     answerModel,
+    queryExpansionModel,
+    hybridConfig: {
+      enabled: config.hybridSearchEnabled,
+      rerank: config.hybridSearchRerank,
+      queryExpansionEnabled: config.hybridQueryExpansionEnabled,
+      fetchMultiplier: config.hybridSearchFetchMultiplier,
+      debugMode: config.ragDebugMode,
+    },
     answerTopUnidades: config.answerTopUnidades,
     answerMaxUnidadChars: config.answerMaxUnidadChars,
     now: dependencies.routeNowProvider,
@@ -449,3 +484,4 @@ if (require.main === module) {
     process.exitCode = 1;
   });
 }
+

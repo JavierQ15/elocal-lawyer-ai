@@ -1,16 +1,18 @@
-﻿import type { FlowProducer } from "bullmq";
-import type { SyncStateDoc, SyncStageStatus } from "@boe/core/db/repositories";
-import { enqueueNormaFlow, PIPELINE_STAGE_ORDER } from "../flows";
-import { getPipelineQueueLoad, sleep } from "../queueMetrics";
+import type { FlowProducer } from "bullmq";
+import type IORedis from "ioredis";
+import type { SyncStateDoc } from "@boe/core/db/repositories";
+import { buildBatchId, runPhasedBatch } from "../phasedBatches";
+import { parsePositiveInt, type PipelineQueues, type ResumeSeedJobData } from "../queues";
 import type { PipelineServices } from "../services";
-import type { PipelineQueues, PipelineStage, ResumeSeedJobData } from "../queues";
 
 export interface ResumeSeedResult {
   candidates: number;
   reseeded: number;
   enqueued: number;
   duplicateJobs: number;
-  alreadyComplete: number;
+  batchesProcessed: number;
+  semanticFailed: number;
+  embeddingFailed: number;
 }
 
 function sanitizePositive(value: number, fallback: number): number {
@@ -20,94 +22,44 @@ function sanitizePositive(value: number, fallback: number): number {
   return Math.floor(value);
 }
 
-function normalizeStatus(raw: unknown): SyncStageStatus {
-  if (raw === "pending" || raw === "running" || raw === "ok" || raw === "failed") {
-    return raw;
+function parseFailRate(raw: string | undefined, fallback: number): number {
+  if (!raw) {
+    return fallback;
   }
 
-  if (raw === "error") {
-    return "failed";
+  const parsed = Number.parseFloat(raw);
+  if (!Number.isFinite(parsed)) {
+    return fallback;
   }
 
-  return "pending";
-}
-
-function readStageStatus(doc: SyncStateDoc, stage: PipelineStage): SyncStageStatus {
-  const rawDoc = doc as unknown as Record<string, unknown>;
-  if (!rawDoc.stages || typeof rawDoc.stages !== "object") {
-    if (stage === "sync") {
-      return normalizeStatus(rawDoc.status);
-    }
-
-    return "pending";
+  if (parsed <= 0) {
+    return 0;
   }
 
-  const stages = rawDoc.stages as Record<string, unknown>;
-  const stageRow = stages[stage];
-
-  if (!stageRow || typeof stageRow !== "object") {
-    return "pending";
+  if (parsed >= 1) {
+    return 1;
   }
 
-  return normalizeStatus((stageRow as Record<string, unknown>).status);
-}
-
-function pickStartStage(doc: SyncStateDoc): PipelineStage | null {
-  for (const stage of PIPELINE_STAGE_ORDER) {
-    const status = readStageStatus(doc, stage);
-    if (status !== "ok") {
-      return stage;
-    }
-  }
-
-  return null;
-}
-
-async function waitForQueueCapacity(
-  services: PipelineServices,
-  queues: Pick<PipelineQueues, "sync" | "build" | "index">,
-  limits: { sync: number; build: number; index: number },
-): Promise<void> {
-  while (true) {
-    const load = await getPipelineQueueLoad(queues);
-
-    const hasCapacity =
-      load.sync.total <= limits.sync &&
-      load.build.total <= limits.build &&
-      load.index.total <= limits.index;
-
-    if (hasCapacity) {
-      return;
-    }
-
-    services.logger.debug(
-      {
-        queueLoad: load,
-        limits,
-      },
-      "resume seed waiting for queue capacity",
-    );
-
-    await sleep(1000);
-  }
+  return parsed;
 }
 
 export async function runResumeSeed(
   services: PipelineServices,
   deps: {
+    connection: IORedis;
     flowProducer: FlowProducer;
-    queues: Pick<PipelineQueues, "sync" | "build" | "index">;
+    queues: Pick<PipelineQueues, "build" | "index">;
   },
   options: ResumeSeedJobData,
 ): Promise<ResumeSeedResult> {
   const syncStateCollection = services.mongo.db.collection<SyncStateDoc>("sync_state");
   const batchSize = sanitizePositive(options.batchSize, 200);
-
-  const limits = {
-    sync: sanitizePositive(options.concurrencySync, 4) * 4,
-    build: sanitizePositive(options.concurrencyBuild, 4) * 4,
-    index: sanitizePositive(options.concurrencyIndex, 4) * 4,
-  };
+  const toleranceFailRate = parseFailRate(process.env.BATCH_TOLERANCE_FAIL_RATE, 0);
+  const barrierPollMs = parsePositiveInt(process.env.PIPELINE_BATCH_BARRIER_POLL_MS, 2000);
+  const warmupTimeoutMs = parsePositiveInt(process.env.PIPELINE_WARMUP_TIMEOUT_MS, 120000);
+  const lockTtlMs = parsePositiveInt(process.env.GPU_LOCK_TTL_MS, 30000);
+  const lockWaitTimeoutMs = parsePositiveInt(process.env.GPU_LOCK_WAIT_TIMEOUT_MS, 120000);
+  const lockRetryDelayMs = parsePositiveInt(process.env.GPU_LOCK_RETRY_DELAY_MS, 500);
 
   const query = {
     $or: [
@@ -117,7 +69,7 @@ export async function runResumeSeed(
   };
 
   const cursor = syncStateCollection
-    .find(query)
+    .find(query, { projection: { _id: 0, id_norma: 1 } })
     .sort({ last_seen_at: 1, id_norma: 1 });
 
   if (typeof options.limit === "number" && options.limit > 0) {
@@ -131,56 +83,67 @@ export async function runResumeSeed(
     reseeded: 0,
     enqueued: 0,
     duplicateJobs: 0,
-    alreadyComplete: 0,
+    batchesProcessed: 0,
+    semanticFailed: 0,
+    embeddingFailed: 0,
   };
 
   services.logger.info(
     {
       candidates: candidates.length,
       batchSize,
-      limits,
       limit: options.limit,
+      toleranceFailRate,
     },
     "resume seed started",
   );
 
   for (let start = 0; start < candidates.length; start += batchSize) {
-    const batch = candidates.slice(start, start + batchSize);
-    await waitForQueueCapacity(services, deps.queues, limits);
+    const batchDocs = candidates.slice(start, start + batchSize);
+    const batchIds = batchDocs.map((doc) => doc.id_norma);
+    const batchIndex = Math.floor(start / batchSize);
+    const batchId = buildBatchId("resume", batchIndex, batchIds);
 
-    for (const doc of batch) {
-      const startStage = pickStartStage(doc);
-      if (!startStage) {
-        result.alreadyComplete += 1;
-        continue;
-      }
+    await services.mongo.repos.syncState.ensureNormasPending(
+      batchIds,
+      new Date(),
+      false,
+      { forceResetStages: false },
+    );
 
-      const now = new Date();
-      await services.mongo.repos.syncState.ensureNormaPending(doc.id_norma, now, false);
+    const batchResult = await runPhasedBatch({
+      services,
+      deps,
+      batchId,
+      normaIds: batchIds,
+      trigger: "resume",
+      toleranceFailRate,
+      barrierPollMs,
+      warmupTimeoutMs,
+      lockTtlMs,
+      lockWaitTimeoutMs,
+      lockRetryDelayMs,
+    });
 
-      result.reseeded += 1;
-
-      const enqueued = await enqueueNormaFlow(deps.flowProducer, {
-        idNorma: doc.id_norma,
-        trigger: "resume",
-        startFromStage: startStage,
-      });
-
-      if (enqueued.enqueued) {
-        result.enqueued += 1;
-      } else if (enqueued.reason === "duplicate") {
-        result.duplicateJobs += 1;
-      }
-    }
+    result.reseeded += batchIds.length;
+    result.enqueued += batchResult.semantic.enqueued + batchResult.embedding.enqueued;
+    result.duplicateJobs += batchResult.semantic.duplicate + batchResult.embedding.duplicate;
+    result.semanticFailed += batchResult.semantic.failedCount;
+    result.embeddingFailed += batchResult.embedding.failedCount;
+    result.batchesProcessed += 1;
 
     services.logger.info(
       {
+        batchId,
+        batchIndex,
+        batchSize: batchIds.length,
         reseeded: result.reseeded,
         enqueued: result.enqueued,
         duplicateJobs: result.duplicateJobs,
-        alreadyComplete: result.alreadyComplete,
+        semanticFailed: result.semanticFailed,
+        embeddingFailed: result.embeddingFailed,
       },
-      "resume seed batch enqueued",
+      "resume seed batch completed",
     );
   }
 

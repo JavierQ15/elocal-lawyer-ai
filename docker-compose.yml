@@ -130,6 +130,22 @@ services:
     <<: *pipeline-common
     command: ["node", "packages/pipeline/dist/index.js", "backfill", "--wait"]
 
+  scheduler-norma-id:
+    <<: *pipeline-common
+    command:
+      - "node"
+      - "packages/pipeline/dist/index.js"
+      - "backfill"
+      - "--norma-id"
+      - "BOE-A-2021-21653"
+      - "BOE-A-1994-28968"
+      - "BOE-A-2015-11724"
+      - "BOE-A-2015-11430"
+      - "BOE-A-2007-13409"
+      - "BOE-A-2006-21990"
+      - "BOE-A-2024-22438"
+      - "--wait"
+
   bull-board:
     <<: *pipeline-common
     command: ["node", "packages/pipeline/dist/board.js"]

@@ -15,6 +15,7 @@ function buildHit(input: {
   return {
     idChunk: input.idChunk,
     score: input.score,
+    vectorScore: input.score,
     text: input.text,
     meta: {
       id_unidad: input.idUnidad,
@@ -32,6 +33,7 @@ function buildHit(input: {
       url_html_consolidada: `https://example.test/${input.idNorma}`,
       url_eli: `https://example.test/eli/${input.idNorma}`,
       tags: [],
+      enriched: null,
     },
   };
 }

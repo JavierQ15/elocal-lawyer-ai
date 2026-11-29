@@ -1,21 +1,45 @@
-﻿import "dotenv/config";
+import "@boe/core/env/bootstrap";
 import { Worker } from "bullmq";
+import { createEmbedderFromEnv } from "@boe/core/embeddings";
 import {
   JOB_NAMES,
   QUEUE_NAMES,
   createRedisConnection,
   parsePositiveInt,
+  type IndexQueueJobData,
   type NormaStageJobData,
 } from "../queues";
 import { closePipelineServices, createPipelineServices } from "../services";
 import { runWorkspaceNodeScript } from "../subprocess";
+import { enforceGpuModeOrDelay } from "../gpuMode";
+
+function requiresEmbeddingMode(jobName: string): boolean {
+  return jobName === JOB_NAMES.indexNorma || jobName === JOB_NAMES.warmupEmbedding;
+}
+
+async function runEmbeddingWarmup(): Promise<{ model: string; latency_ms: number; vector_size: number }> {
+  const model = process.env.EMBEDDINGS_MODEL ?? "qwen3-embedding:8b";
+  const embedder = createEmbedderFromEnv();
+  const started = Date.now();
+  const vector = await embedder.embed("Warm-up embedding para pipeline.");
+
+  return {
+    model,
+    latency_ms: Date.now() - started,
+    vector_size: vector.length,
+  };
+}
 
 async function main(): Promise<void> {
   const verbose = process.argv.includes("--verbose") || process.argv.includes("-v");
   const services = await createPipelineServices({ verbose });
   const connection = createRedisConnection();
 
-  const concurrency = parsePositiveInt(process.env.PIPELINE_CONCURRENCY_INDEX, 2);
+  const concurrency = parsePositiveInt(
+    process.env.EMBEDDING_CONCURRENCY,
+    parsePositiveInt(process.env.PIPELINE_CONCURRENCY_INDEX, 2),
+  );
+  const blockDelayMs = parsePositiveInt(process.env.MODE_BLOCK_DELAY_MS, 10000);
   const rateLimitMax = parsePositiveInt(process.env.PIPELINE_INDEX_RATE_LIMIT_MAX, 0);
   const rateLimitDuration = parsePositiveInt(
     process.env.PIPELINE_INDEX_RATE_LIMIT_DURATION_MS,
@@ -25,17 +49,50 @@ async function main(): Promise<void> {
   const defaultBatchSize = parsePositiveInt(process.env.INDEXER_BATCH_SIZE, 32);
   const defaultEmbedConcurrency = parsePositiveInt(
     process.env.INDEXER_EMBED_CONCURRENCY,
-    4,
+    parsePositiveInt(process.env.EMBEDDING_CONCURRENCY, 2),
   );
 
-  const worker = new Worker<NormaStageJobData>(
+  const worker = new Worker<IndexQueueJobData>(
     QUEUE_NAMES.index,
-    async (job) => {
+    async (job, token) => {
+      if (requiresEmbeddingMode(job.name)) {
+        if (!token) {
+          throw new Error("Missing BullMQ token when enforcing embedding gpu mode");
+        }
+
+        await enforceGpuModeOrDelay({
+          connection,
+          queue: QUEUE_NAMES.index,
+          job,
+          token,
+          requiredMode: "embedding",
+          delayMs: blockDelayMs,
+          logger: services.logger,
+        });
+      }
+
+      if (job.name === JOB_NAMES.warmupEmbedding) {
+        const data = await runEmbeddingWarmup();
+        services.logger.info(
+          {
+            queue: QUEUE_NAMES.index,
+            jobId: job.id,
+            name: job.name,
+            ...data,
+          },
+          "embedding warm-up completed",
+        );
+        return {
+          warmup: "embedding",
+          ...data,
+        };
+      }
+
       if (job.name !== JOB_NAMES.indexNorma) {
         throw new Error(`Unexpected job name in ${QUEUE_NAMES.index}: ${job.name}`);
       }
 
-      const idNorma = job.data?.id_norma;
+      const idNorma = (job.data as NormaStageJobData | undefined)?.id_norma;
       if (!idNorma) {
         throw new Error("index_norma job missing id_norma");
       }
@@ -103,7 +160,7 @@ async function main(): Promise<void> {
         queue: QUEUE_NAMES.index,
         jobId: job.id,
         name: job.name,
-        id_norma: job.data?.id_norma,
+        id_norma: (job.data as Partial<NormaStageJobData> | undefined)?.id_norma,
       },
       "index job completed",
     );
@@ -115,7 +172,7 @@ async function main(): Promise<void> {
         queue: QUEUE_NAMES.index,
         jobId: job?.id,
         name: job?.name,
-        id_norma: job?.data?.id_norma,
+        id_norma: (job?.data as Partial<NormaStageJobData> | undefined)?.id_norma,
         err: error?.message,
       },
       "index job failed",
@@ -126,6 +183,7 @@ async function main(): Promise<void> {
     {
       queue: QUEUE_NAMES.index,
       concurrency,
+      blockDelayMs,
       defaultBatchSize,
       defaultEmbedConcurrency,
       rateLimitMax,

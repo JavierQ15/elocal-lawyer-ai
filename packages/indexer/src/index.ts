@@ -1,13 +1,18 @@
-﻿import "dotenv/config";
+import "@boe/core/env/bootstrap";
 import { Command } from "commander";
 import pLimit from "p-limit";
 import { QdrantClient, type Schemas } from "@qdrant/js-client-rest";
 import { loadConfig } from "@boe/core/config";
 import { createLogger } from "@boe/core/logger";
 import { createMongoContext } from "@boe/core/db/mongo";
-import type { ChunkSemanticoDoc } from "@boe/core/semantic/contracts";
+import type {
+  ChunkSemanticoDoc,
+  ChunkSemanticoMetadataEnriched,
+} from "@boe/core/semantic/contracts";
 import { createEmbedderFromEnv } from "@boe/core/embeddings";
+import { getLocalEmbeddingsUrlsFromEnv } from "@boe/core/llm/endpoints";
 import { toQdrantVigenciaHastaMs } from "@boe/core/qdrant";
+import { deterministicId } from "@boe/core/utils/hash";
 
 interface IndexerOptions {
   batchSize: number;
@@ -28,6 +33,27 @@ interface IndexerStats {
   cleanupScanned: number;
   cleanupDeleted: number;
 }
+
+type PayloadFieldSchema = NonNullable<Schemas["CreateFieldIndex"]["field_schema"]>;
+
+interface PayloadIndexDefinition {
+  field_name: string;
+  field_schema: PayloadFieldSchema;
+}
+
+const PAYLOAD_INDEX_DEFINITIONS: PayloadIndexDefinition[] = [
+  { field_name: "topics", field_schema: "keyword" },
+  { field_name: "keywords", field_schema: "keyword" },
+  { field_name: "entities_diseases", field_schema: "keyword" },
+  { field_name: "entities_laws", field_schema: "keyword" },
+  { field_name: "entities_organizations", field_schema: "keyword" },
+  { field_name: "content_type", field_schema: "keyword" },
+  { field_name: "specific_conditions", field_schema: "keyword" },
+  { field_name: "relevance_score", field_schema: "float" },
+  { field_name: "is_general", field_schema: "bool" },
+  { field_name: "has_enriched_metadata", field_schema: "bool" },
+  { field_name: "searchable_text", field_schema: "text" },
+];
 
 function parseIntOption(value: string): number {
   const parsed = Number.parseInt(value, 10);
@@ -68,8 +94,93 @@ function normalizeMongoEnvForCore(): void {
   }
 }
 
-function buildPayload(chunk: ChunkSemanticoDoc): Record<string, unknown> {
-  return {
+function normalizeStringArray(values: string[] | undefined): string[] {
+  if (!Array.isArray(values)) {
+    return [];
+  }
+
+  const output: string[] = [];
+  const seen = new Set<string>();
+
+  for (const entry of values) {
+    const value = entry.trim();
+    if (value.length === 0) {
+      continue;
+    }
+
+    const key = value.toLowerCase();
+    if (seen.has(key)) {
+      continue;
+    }
+
+    seen.add(key);
+    output.push(value);
+  }
+
+  return output;
+}
+
+function buildMetadataEnrichedHash(
+  metadata: ChunkSemanticoMetadataEnriched | null | undefined,
+): string | null {
+  if (!metadata) {
+    return null;
+  }
+
+  const stableMetadata = {
+    chunk_id: metadata.chunk_id,
+    texto_hash: metadata.texto_hash,
+    quality: metadata.quality,
+    extraction: metadata.extraction.version,
+    entities: {
+      laws: metadata.entities.laws,
+      organizations: metadata.entities.organizations,
+      diseases: metadata.entities.diseases,
+      boe_ids: metadata.entities.boe_ids,
+    },
+    topics: metadata.topics,
+    keywords: metadata.keywords,
+    content_type: metadata.content_type,
+    scope_tags: metadata.scope_tags,
+    legal_concepts: metadata.legal_concepts,
+    relevance_score: metadata.relevance_score,
+  };
+
+  return deterministicId([JSON.stringify(stableMetadata)]);
+}
+
+function buildSearchableText(parts: string[]): string {
+  return parts
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0)
+    .join(" ")
+    .trim();
+}
+
+function buildPayload(
+  chunk: ChunkSemanticoDoc,
+  metadataEnriched: ChunkSemanticoMetadataEnriched | null | undefined,
+): Record<string, unknown> {
+  const hasEnrichedMetadata = Boolean(metadataEnriched);
+  const entitiesLaws = normalizeStringArray(metadataEnriched?.entities.laws ?? []);
+  const entitiesDiseases = normalizeStringArray(metadataEnriched?.entities.diseases ?? []);
+  const entitiesOrganizations = normalizeStringArray(metadataEnriched?.entities.organizations ?? []);
+  const topics = normalizeStringArray(metadataEnriched?.topics);
+  const keywords = normalizeStringArray([
+    ...(metadataEnriched?.keywords ?? []),
+    ...(metadataEnriched?.legal_concepts ?? []),
+  ]);
+  const specificConditions = normalizeStringArray(metadataEnriched?.scope_tags ?? []);
+  const searchableText = buildSearchableText([
+    keywords.join(" "),
+    topics.join(" "),
+    entitiesDiseases.join(" "),
+    chunk.texto,
+  ]);
+  const metadataEnrichedHash = buildMetadataEnrichedHash(metadataEnriched);
+
+  const payload: Record<string, unknown> = {
+    // Datos originales
     chunk_id: chunk._id, // Guardar el _id original de MongoDB
     id_norma: chunk.metadata.id_norma,
     id_unidad: chunk.id_unidad,
@@ -87,12 +198,101 @@ function buildPayload(chunk: ChunkSemanticoDoc): Record<string, unknown> {
     text: chunk.texto,
     texto_hash: chunk.texto_hash,
     chunking_hash: chunk.chunking_hash,
+    // Metadata enriched para hybrid search
+    has_enriched_metadata: hasEnrichedMetadata,
+    entities_laws: entitiesLaws,
+    entities_diseases: entitiesDiseases,
+    entities_organizations: entitiesOrganizations,
+    topics,
+    keywords,
+    is_general: (metadataEnriched?.scope_tags?.length ?? 0) === 0,
+    specific_conditions: specificConditions,
+    relevance_score: metadataEnriched?.relevance_score ?? 0,
+    searchable_text: searchableText,
+    metadata_enriched_hash: metadataEnrichedHash,
   };
+
+  if (metadataEnriched?.content_type) {
+    payload.content_type = metadataEnriched.content_type;
+  }
+
+  return payload;
+}
+
+function getPayloadMetadataHash(
+  payload: Schemas["Payload"] | Record<string, unknown> | null | undefined,
+): string | null {
+  if (!payload || typeof payload !== "object") {
+    return null;
+  }
+
+  const value = (payload as Record<string, unknown>).metadata_enriched_hash;
+  if (typeof value !== "string") {
+    return null;
+  }
+
+  const normalized = value.trim();
+  return normalized.length > 0 ? normalized : null;
+}
+
+function hasPayloadIndex(payloadSchema: Record<string, unknown>, fieldName: string): boolean {
+  return Object.prototype.hasOwnProperty.call(payloadSchema, fieldName);
+}
+
+function isAlreadyIndexedError(error: unknown): boolean {
+  const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  return (
+    message.includes("already exists") ||
+    message.includes("already indexed") ||
+    message.includes("already has an index")
+  );
+}
+
+async function ensurePayloadIndexes(
+  client: QdrantClient,
+  collection: string,
+  logger: ReturnType<typeof createLogger>,
+): Promise<void> {
+  const collectionInfo = await client.getCollection(collection);
+  const payloadSchema = (collectionInfo.payload_schema ?? {}) as Record<string, unknown>;
+
+  for (const indexDefinition of PAYLOAD_INDEX_DEFINITIONS) {
+    if (hasPayloadIndex(payloadSchema, indexDefinition.field_name)) {
+      continue;
+    }
+
+    try {
+      await client.createPayloadIndex(collection, {
+        field_name: indexDefinition.field_name,
+        field_schema: indexDefinition.field_schema,
+        wait: true,
+      });
+      logger.info(
+        {
+          collection,
+          field_name: indexDefinition.field_name,
+          field_schema: indexDefinition.field_schema,
+        },
+        "payload index ensured",
+      );
+    } catch (error) {
+      if (isAlreadyIndexedError(error)) {
+        logger.debug(
+          { collection, field_name: indexDefinition.field_name },
+          "payload index already exists",
+        );
+        continue;
+      }
+
+      throw error;
+    }
+  }
 }
 
 function payloadHasSameHashes(
   payload: Schemas["Payload"] | Record<string, unknown> | null | undefined,
   chunk: ChunkSemanticoDoc,
+  metadataEnriched: ChunkSemanticoMetadataEnriched | null | undefined,
 ): boolean {
   if (!payload || typeof payload !== "object") {
     return false;
@@ -101,14 +301,17 @@ function payloadHasSameHashes(
   const row = payload as Record<string, unknown>;
   const expectedVigenciaDesde = chunk.metadata.fecha_vigencia_desde?.getTime() ?? 0;
   const expectedVigenciaHasta = toQdrantVigenciaHastaMs(chunk.metadata.fecha_vigencia_hasta);
+  const expectedMetadataEnrichedHash = buildMetadataEnrichedHash(metadataEnriched);
+  const currentMetadataEnrichedHash = getPayloadMetadataHash(payload);
 
   return (
     row.id_norma === chunk.metadata.id_norma &&
-    row.id_unidad === chunk.id_unidad &&
-    row.texto_hash === chunk.texto_hash &&
-    row.chunking_hash === chunk.chunking_hash &&
-    row.vigencia_desde === expectedVigenciaDesde &&
-    row.vigencia_hasta === expectedVigenciaHasta
+      row.id_unidad === chunk.id_unidad &&
+      row.texto_hash === chunk.texto_hash &&
+      row.chunking_hash === chunk.chunking_hash &&
+      row.vigencia_desde === expectedVigenciaDesde &&
+      row.vigencia_hasta === expectedVigenciaHasta &&
+      currentMetadataEnrichedHash === expectedMetadataEnrichedHash
   );
 }
 
@@ -175,8 +378,9 @@ async function ensureCollection(
 async function main(): Promise<void> {
   const program = new Command();
   const defaultBatchSize = Number.parseInt(process.env.INDEXER_BATCH_SIZE ?? "32", 10);
+  const localEmbeddingEndpoints = Math.max(1, getLocalEmbeddingsUrlsFromEnv().length);
   const defaultEmbedConcurrency = Number.parseInt(
-    process.env.INDEXER_EMBED_CONCURRENCY ?? "4",
+    process.env.INDEXER_EMBED_CONCURRENCY ?? String(4 * localEmbeddingEndpoints),
     10,
   );
   const defaultCleanupScrollBatchSize = Number.parseInt(
@@ -277,8 +481,8 @@ async function main(): Promise<void> {
       cursor.limit(options.limit);
     }
 
-    // Crear la colecciÃ³n antes de procesar chunks para evitar race conditions
-    // Obtenemos el tamaÃ±o del vector del primer embedding
+    // Crear la colección antes de procesar chunks para evitar race conditions
+    // Obtenemos el tamaño del vector del primer embedding
     let collectionExists = (await qdrant.collectionExists(qdrantCollection)).exists;
 
     if (!collectionExists) {
@@ -289,6 +493,10 @@ async function main(): Promise<void> {
         logger.info({ collection: qdrantCollection, vectorSize: testVector.length }, "collection ready");
         collectionExists = true;
       }
+    }
+
+    if (collectionExists) {
+      await ensurePayloadIndexes(qdrant, qdrantCollection, logger);
     }
 
     const cleanupDisabledByLimit = typeof options.limit === "number" && options.limit > 0;
@@ -493,8 +701,9 @@ async function main(): Promise<void> {
         await Promise.all(
           batchWithIds.map(({ chunk, pointId }) =>
             limiter(async () => {
+              const metadataEnriched = chunk.metadata_enriched;
               const existingPayload = existingPayloadByPointId.get(pointId);
-              if (payloadHasSameHashes(existingPayload, chunk)) {
+              if (payloadHasSameHashes(existingPayload, chunk, metadataEnriched)) {
                 stats.skippedSameHash += 1;
                 return null;
               }
@@ -505,7 +714,7 @@ async function main(): Promise<void> {
               return {
                 id: pointId,
                 vector,
-                payload: buildPayload(chunk),
+                payload: buildPayload(chunk, metadataEnriched),
               };
             }),
           ),
@@ -572,5 +781,6 @@ main().catch((error) => {
   console.error(message);
   process.exitCode = 1;
 });
+
 
 

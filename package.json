@@ -10,6 +10,7 @@
     "dev:web": "pnpm --filter @boe/web-ui dev",
     "dev:ingestor": "pnpm --filter @boe/ingestor dev",
     "dev:builder": "pnpm --filter @boe/builder dev",
+    "builder:debug-metadata": "pnpm --filter @boe/builder debug-metadata",
     "dev:indexer": "pnpm --filter @boe/indexer dev",
     "pipeline:backfill": "pnpm --filter @boe/pipeline exec node dist/index.js backfill",
     "pipeline:resume": "pnpm --filter @boe/pipeline exec node dist/index.js resume",

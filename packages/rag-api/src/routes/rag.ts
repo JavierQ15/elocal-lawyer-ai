@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
+import type { Schemas } from "@qdrant/js-client-rest";
 import type { RagUnidadRecord } from "@boe/core/db/unidades";
 import type { Embedder } from "@boe/core/embeddings";
 import type { QdrantRagClient, RagSearchMode, RagVectorHit, RagVectorSearchOutput } from "@boe/core/qdrant";
@@ -10,6 +11,59 @@ export type RagScope = "ESTATAL" | "AUTONOMICO_MAS_ESTATAL";
 const ESTATAL_TERRITORIO_CODIGO = "ES:STATE";
 const DEFAULT_ANSWER_TOP_UNIDADES = 5;
 const DEFAULT_ANSWER_MAX_UNIDAD_CHARS = 6000;
+const DEFAULT_HYBRID_FETCH_MULTIPLIER = 3;
+const MAX_HYBRID_FETCH_TOP_K = 50;
+const CONTENT_TYPES = ["normativa", "procedimiento", "definicion", "derecho", "obligacion"] as const;
+type HybridContentType = (typeof CONTENT_TYPES)[number];
+
+type QueryIntent = "normativa_especifica" | "procedimiento" | "derecho" | "comparacion" | "general";
+
+export interface ExpandedQuery {
+  original: string;
+  entities: {
+    diseases: string[];
+    laws: string[];
+    keywords: string[];
+  };
+  intent: QueryIntent;
+  filters: {
+    must_contain_diseases: string[];
+    preferred_content_types: HybridContentType[];
+  };
+}
+
+export interface RagHybridConfig {
+  enabled: boolean;
+  rerank: boolean;
+  queryExpansionEnabled: boolean;
+  fetchMultiplier: number;
+  debugMode: boolean;
+}
+
+interface QueryExpansionResult {
+  expanded: ExpandedQuery;
+  usedModel: boolean;
+  error: string | null;
+  timeMs: number;
+}
+
+interface HybridFilterDebug {
+  must: Schemas["Condition"][];
+  should: Schemas["Condition"][];
+  must_not: Schemas["Condition"][];
+}
+
+interface RerankDebugResult {
+  id_chunk: string;
+  score_vectorial: number;
+  score_reranked: number;
+  boost_applied: {
+    disease_match: number;
+    keyword_match: number;
+    relevance: number;
+    intent_penalty: number;
+  };
+}
 
 const optionalTrimmedStringSchema = z.preprocess(
   (value) => (typeof value === "string" && value.trim().length === 0 ? undefined : value),
@@ -99,8 +153,10 @@ export interface RagRouteDependencies {
   unidadStore?: RagUnidadStore;
   territorioStore?: RagTerritorioStore;
   answerModel?: LlmChatClient;
+  queryExpansionModel?: LlmChatClient;
   answerTopUnidades?: number;
   answerMaxUnidadChars?: number;
+  hybridConfig?: Partial<RagHybridConfig>;
   now?: () => Date;
 }
 
@@ -113,11 +169,19 @@ interface RagSearchExecution {
   territorialFilter: ResolvedTerritorialFilter;
   embedTimeMs: number;
   searchOutput: RagVectorSearchOutput;
+  finalResults: RagVectorHit[];
+  hybridConfig: RagHybridConfig;
+  expandedQuery: ExpandedQuery;
+  queryExpansion: QueryExpansionResult;
+  hybridFilter: HybridFilterDebug;
+  rerankDebug: RerankDebugResult[];
+  vectorQueryText: string;
 }
 
 interface RagSearchResultDto {
   id_chunk: string;
   score: number;
+  score_vectorial?: number;
   text: string;
   meta: {
     id_unidad: string | null;
@@ -134,6 +198,20 @@ interface RagSearchResultDto {
     fecha_vigencia_hasta: string | null;
     url_html_consolidada: string | null;
     url_eli: string | null;
+    enriched?: {
+      has_enriched_metadata: boolean;
+      entities: {
+        laws: string[];
+        diseases: string[];
+        organizations: string[];
+      };
+      topics: string[];
+      keywords: string[];
+      content_type: string | null;
+      is_general: boolean | null;
+      specific_conditions: string[];
+      relevance_score: number | null;
+    };
   };
   citation: {
     label: string;
@@ -215,6 +293,441 @@ export function resolveTerritorialFilter(input: ParsedRagSearchRequest): Resolve
   return {};
 }
 
+function normalizeStringArray(values: unknown, maxItems = 20): string[] {
+  if (!Array.isArray(values)) {
+    return [];
+  }
+
+  const seen = new Set<string>();
+  const output: string[] = [];
+
+  for (const raw of values) {
+    const value = typeof raw === "string" ? raw.trim() : String(raw ?? "").trim();
+    if (value.length === 0) {
+      continue;
+    }
+    const key = value.toLowerCase();
+    if (seen.has(key)) {
+      continue;
+    }
+
+    seen.add(key);
+    output.push(value);
+    if (output.length >= maxItems) {
+      break;
+    }
+  }
+
+  return output;
+}
+
+function normalizeHybridContentTypes(values: unknown): HybridContentType[] {
+  const normalized = normalizeStringArray(values, CONTENT_TYPES.length).map((value) =>
+    value.toLowerCase(),
+  );
+  return normalized.filter((value): value is HybridContentType =>
+    CONTENT_TYPES.includes(value as HybridContentType),
+  );
+}
+
+function inferIntentFromQuery(query: string): QueryIntent {
+  const lowered = query.toLowerCase();
+  if (/\bcompar(ar|acion)\b/i.test(lowered)) {
+    return "comparacion";
+  }
+  if (/\bprocedimiento\b|\btramite\b|\bsolicitud\b|\bplazo\b/i.test(lowered)) {
+    return "procedimiento";
+  }
+  if (/\bderecho(s)?\b|\btengo derecho\b|\bprestacion\b/i.test(lowered)) {
+    return "derecho";
+  }
+  if (/\bley\b|\bart[íi]culo\b|\bdisposici[oó]n\b|\bnormativa\b/i.test(lowered)) {
+    return "normativa_especifica";
+  }
+  return "general";
+}
+
+function inferPreferredContentTypes(intent: QueryIntent): HybridContentType[] {
+  if (intent === "procedimiento") {
+    return ["procedimiento"];
+  }
+  if (intent === "derecho") {
+    return ["derecho", "normativa"];
+  }
+  if (intent === "normativa_especifica") {
+    return ["normativa", "obligacion", "derecho"];
+  }
+  return [];
+}
+
+function inferDiseasesFromQuery(query: string): string[] {
+  const diseases: string[] = [];
+  const explicit = query.match(
+    /\b(ELA|esclerosis lateral amiotr[oó]fica|alzheimer|parkinson|fibromialgia|esclerosis m[úu]ltiple|epoc)\b/gi,
+  );
+  if (explicit) {
+    diseases.push(...explicit);
+  }
+
+  const acronyms = query.match(/\b[A-Z]{2,8}\b/g) ?? [];
+  diseases.push(...acronyms);
+  return normalizeStringArray(diseases, 10);
+}
+
+function inferLawsFromQuery(query: string): string[] {
+  const laws: string[] = [];
+  const normalizedMatches = query.match(/\bLey\s+\d+\/\d{4}\b/gi);
+  if (normalizedMatches) {
+    laws.push(...normalizedMatches);
+  }
+  const boeMatches = query.match(/\bBOE-[A-Z]-\d{4}-\d+\b/gi);
+  if (boeMatches) {
+    laws.push(...boeMatches);
+  }
+  return normalizeStringArray(laws, 10);
+}
+
+function inferKeywordsFromQuery(query: string): string[] {
+  const tokens = query
+    .toLowerCase()
+    .match(/[a-záéíóúüñ0-9%]+/gi)
+    ?.filter((token) => token.length >= 4) ?? [];
+  return normalizeStringArray(tokens, 12);
+}
+
+function buildHeuristicExpandedQuery(query: string): ExpandedQuery {
+  const diseases = inferDiseasesFromQuery(query);
+  const intent = inferIntentFromQuery(query);
+  return {
+    original: query,
+    entities: {
+      diseases,
+      laws: inferLawsFromQuery(query),
+      keywords: inferKeywordsFromQuery(query),
+    },
+    intent,
+    filters: {
+      must_contain_diseases: [...diseases],
+      preferred_content_types: inferPreferredContentTypes(intent),
+    },
+  };
+}
+
+function buildQueryExpansionPrompt(query: string): string {
+  return [
+    "Analiza esta pregunta de un usuario sobre legislacion espanola.",
+    "",
+    `PREGUNTA: "${query}"`,
+    "",
+    "Extrae:",
+    "1) Entidades clave (enfermedades, leyes, conceptos).",
+    "2) Intencion: normativa_especifica|procedimiento|derecho|comparacion|general.",
+    "3) Filtros de retrieval: must_contain_diseases y preferred_content_types.",
+    "",
+    "Responde SOLO JSON valido con esta forma:",
+    "{",
+    '  "original": "...",',
+    '  "entities": { "diseases": [], "laws": [], "keywords": [] },',
+    '  "intent": "normativa_especifica|procedimiento|derecho|comparacion|general",',
+    '  "filters": {',
+    '    "must_contain_diseases": [],',
+    '    "preferred_content_types": ["normativa|procedimiento|definicion|derecho|obligacion"]',
+    "  }",
+    "}",
+  ].join("\n");
+}
+
+function parseJsonPayload(text: string): unknown {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) {
+    throw new Error("empty model response");
+  }
+
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    const first = trimmed.indexOf("{");
+    const last = trimmed.lastIndexOf("}");
+    if (first < 0 || last <= first) {
+      throw new Error("JSON object not found in model response");
+    }
+    return JSON.parse(trimmed.slice(first, last + 1)) as unknown;
+  }
+}
+
+function normalizeExpandedQuery(raw: unknown, originalQuery: string): ExpandedQuery {
+  const fallback = buildHeuristicExpandedQuery(originalQuery);
+  if (!raw || typeof raw !== "object") {
+    return fallback;
+  }
+
+  const obj = raw as Record<string, unknown>;
+  const intentValue = typeof obj.intent === "string" ? obj.intent.trim().toLowerCase() : "";
+  const intent: QueryIntent =
+    intentValue === "normativa_especifica" ||
+    intentValue === "procedimiento" ||
+    intentValue === "derecho" ||
+    intentValue === "comparacion" ||
+    intentValue === "general"
+      ? intentValue
+      : fallback.intent;
+
+  const entities = (obj.entities ?? {}) as Record<string, unknown>;
+  const filters = (obj.filters ?? {}) as Record<string, unknown>;
+  const diseases = normalizeStringArray(entities.diseases, 10);
+
+  return {
+    original:
+      typeof obj.original === "string" && obj.original.trim().length > 0
+        ? obj.original.trim()
+        : originalQuery,
+    entities: {
+      diseases,
+      laws: normalizeStringArray(entities.laws, 10),
+      keywords: normalizeStringArray(entities.keywords, 12),
+    },
+    intent,
+    filters: {
+      must_contain_diseases: normalizeStringArray(filters.must_contain_diseases, 10),
+      preferred_content_types: normalizeHybridContentTypes(filters.preferred_content_types),
+    },
+  };
+}
+
+function resolveHybridConfig(input?: Partial<RagHybridConfig>): RagHybridConfig {
+  return {
+    enabled: input?.enabled ?? true,
+    rerank: input?.rerank ?? true,
+    queryExpansionEnabled: input?.queryExpansionEnabled ?? true,
+    fetchMultiplier: Math.max(1, input?.fetchMultiplier ?? DEFAULT_HYBRID_FETCH_MULTIPLIER),
+    debugMode: input?.debugMode ?? false,
+  };
+}
+
+async function expandQuery(
+  query: string,
+  dependencies: RagRouteDependencies,
+  hybridConfig: RagHybridConfig,
+  logger: { warn: (payload: Record<string, unknown>, message: string) => void },
+): Promise<QueryExpansionResult> {
+  const startedAt = Date.now();
+  const fallback = buildHeuristicExpandedQuery(query);
+
+  if (!hybridConfig.enabled || !hybridConfig.queryExpansionEnabled || !dependencies.queryExpansionModel) {
+    return {
+      expanded: fallback,
+      usedModel: false,
+      error: null,
+      timeMs: Date.now() - startedAt,
+    };
+  }
+
+  try {
+    const modelResponse = await dependencies.queryExpansionModel.complete([
+      {
+        role: "system",
+        content:
+          "Eres un analizador de consultas juridicas. Devuelve solo JSON valido para retrieval semantico.",
+      },
+      {
+        role: "user",
+        content: buildQueryExpansionPrompt(query),
+      },
+    ]);
+    const parsed = parseJsonPayload(modelResponse);
+    const expanded = normalizeExpandedQuery(parsed, query);
+    if (expanded.filters.must_contain_diseases.length === 0 && expanded.entities.diseases.length > 0) {
+      expanded.filters.must_contain_diseases = [...expanded.entities.diseases];
+    }
+    return {
+      expanded,
+      usedModel: true,
+      error: null,
+      timeMs: Date.now() - startedAt,
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    logger.warn({ error: message }, "query expansion failed; using heuristic fallback");
+    return {
+      expanded: fallback,
+      usedModel: false,
+      error: message,
+      timeMs: Date.now() - startedAt,
+    };
+  }
+}
+
+function buildVectorQueryText(expanded: ExpandedQuery): string {
+  const terms = normalizeStringArray(
+    [
+      expanded.original,
+      ...expanded.entities.diseases,
+      ...expanded.entities.laws,
+      ...expanded.entities.keywords,
+    ],
+    24,
+  );
+  return terms.join(" ");
+}
+
+function buildHybridFilter(
+  expanded: ExpandedQuery,
+  hybridConfig: RagHybridConfig,
+): HybridFilterDebug {
+  if (!hybridConfig.enabled) {
+    return {
+      must: [],
+      should: [],
+      must_not: [],
+    };
+  }
+
+  const must: Schemas["Condition"][] = [];
+  const should: Schemas["Condition"][] = [
+    {
+      key: "relevance_score",
+      range: { gte: 0.7 },
+    },
+    {
+      key: "has_enriched_metadata",
+      match: { value: true },
+    },
+  ];
+
+  if (expanded.filters.must_contain_diseases.length > 0) {
+    must.push({
+      key: "entities_diseases",
+      match: { any: expanded.filters.must_contain_diseases },
+    });
+  }
+
+  if (expanded.filters.preferred_content_types.length > 0) {
+    should.push({
+      key: "content_type",
+      match: { any: expanded.filters.preferred_content_types },
+    });
+  }
+
+  return {
+    must,
+    should,
+    must_not: [],
+  };
+}
+
+function countMatches(candidates: string[], values: string[]): number {
+  if (candidates.length === 0 || values.length === 0) {
+    return 0;
+  }
+
+  const normalizedValues = values.map((value) => value.toLowerCase());
+  let matches = 0;
+  for (const candidate of candidates) {
+    const normalized = candidate.toLowerCase();
+    if (normalizedValues.includes(normalized)) {
+      matches += 1;
+    }
+  }
+  return matches;
+}
+
+function countTextMatches(candidates: string[], text: string): number {
+  if (candidates.length === 0) {
+    return 0;
+  }
+  const loweredText = text.toLowerCase();
+  return candidates.filter((candidate) => loweredText.includes(candidate.toLowerCase())).length;
+}
+
+function rerankResults(
+  hits: RagVectorHit[],
+  expanded: ExpandedQuery,
+  topK: number,
+  enabled: boolean,
+): { results: RagVectorHit[]; debug: RerankDebugResult[] } {
+  if (!enabled) {
+    const base = hits.slice(0, topK);
+    return {
+      results: base,
+      debug: base.map((hit) => ({
+        id_chunk: hit.idChunk,
+        score_vectorial: hit.vectorScore,
+        score_reranked: hit.score,
+        boost_applied: {
+          disease_match: 0,
+          keyword_match: 0,
+          relevance: hit.meta.enriched?.relevance_score ?? 0.5,
+          intent_penalty: 1,
+        },
+      })),
+    };
+  }
+
+  const reranked = hits.map((hit) => {
+    let score = hit.score;
+
+    const diseaseMatches =
+      countMatches(expanded.entities.diseases, hit.meta.enriched?.entities.diseases ?? []) +
+      countTextMatches(expanded.entities.diseases, hit.text);
+    if (diseaseMatches > 0) {
+      score *= 1 + diseaseMatches * 0.5;
+    }
+
+    const keywordMatches =
+      countMatches(expanded.entities.keywords, hit.meta.enriched?.keywords ?? []) +
+      countTextMatches(expanded.entities.keywords, hit.text);
+    if (keywordMatches > 0) {
+      score *= 1 + keywordMatches * 0.2;
+    }
+
+    const relevance = hit.meta.enriched?.relevance_score ?? 0.5;
+    score *= 0.5 + relevance * 0.5;
+
+    let intentPenalty = 1;
+    if (
+      expanded.intent === "normativa_especifica" &&
+      expanded.filters.must_contain_diseases.length === 0 &&
+      hit.meta.enriched?.is_general === true
+    ) {
+      intentPenalty = 0.3;
+      score *= intentPenalty;
+    }
+
+    if (
+      expanded.filters.preferred_content_types.length > 0 &&
+      hit.meta.enriched?.content_type &&
+      expanded.filters.preferred_content_types.includes(
+        hit.meta.enriched.content_type as HybridContentType,
+      )
+    ) {
+      score *= 1.1;
+    }
+
+    return {
+      hit: { ...hit, score },
+      debug: {
+        id_chunk: hit.idChunk,
+        score_vectorial: hit.vectorScore,
+        score_reranked: score,
+        boost_applied: {
+          disease_match: diseaseMatches * 0.5,
+          keyword_match: keywordMatches * 0.2,
+          relevance,
+          intent_penalty: intentPenalty,
+        },
+      } satisfies RerankDebugResult,
+    };
+  });
+
+  reranked.sort((left, right) => right.hit.score - left.hit.score);
+  const sliced = reranked.slice(0, topK);
+
+  return {
+    results: sliced.map((item) => item.hit),
+    debug: sliced.map((item) => item.debug),
+  };
+}
+
 function buildFiltersResponse(
   parsed: ParsedRagSearchRequest,
   territorialFilter: ResolvedTerritorialFilter,
@@ -274,6 +787,7 @@ function mapHitToSearchResult(hit: RagVectorHit): RagSearchResultDto {
   return {
     id_chunk: hit.idChunk,
     score: hit.score,
+    score_vectorial: hit.vectorScore,
     text: hit.text,
     meta: {
       id_unidad: hit.meta.id_unidad,
@@ -286,6 +800,7 @@ function mapHitToSearchResult(hit: RagVectorHit): RagSearchResultDto {
       fecha_vigencia_hasta: hit.meta.fecha_vigencia_hasta,
       url_html_consolidada: hit.meta.url_html_consolidada,
       url_eli: hit.meta.url_eli,
+      enriched: hit.meta.enriched ?? undefined,
     },
     citation: buildCitation(hit),
   };
@@ -458,11 +973,20 @@ export function parseRagSearchRequest(
 async function runSearchExecution(
   parsed: ParsedRagSearchRequest,
   dependencies: RagRouteDependencies,
+  logger: { warn: (payload: Record<string, unknown>, message: string) => void },
 ): Promise<RagSearchExecution> {
+  const hybridConfig = resolveHybridConfig(dependencies.hybridConfig);
   const territorialFilter = resolveTerritorialFilter(parsed);
+  const queryExpansion = await expandQuery(parsed.query, dependencies, hybridConfig, logger);
+  const expandedQuery = queryExpansion.expanded;
+  const hybridFilter = buildHybridFilter(expandedQuery, hybridConfig);
+  const vectorQueryText = buildVectorQueryText(expandedQuery);
+  const retrievalTopK = hybridConfig.enabled
+    ? Math.min(MAX_HYBRID_FETCH_TOP_K, Math.max(parsed.topK, parsed.topK * hybridConfig.fetchMultiplier))
+    : parsed.topK;
 
   const embedStartedAt = Date.now();
-  const vector = await dependencies.embedder.embed(parsed.query);
+  const vector = await dependencies.embedder.embed(vectorQueryText);
   const embedTimeMs = Date.now() - embedStartedAt;
 
   const searchOutput = await dependencies.qdrant.search({
@@ -471,15 +995,32 @@ async function runSearchExecution(
     territorio: territorialFilter.territorio,
     territorios: territorialFilter.territorios,
     mode: parsed.mode,
-    topK: parsed.topK,
+    topK: retrievalTopK,
     minScore: parsed.minScore,
     includePreambulo: parsed.includePreambulo,
+    extraMust: hybridFilter.must,
+    extraShould: hybridFilter.should,
+    extraMustNot: hybridFilter.must_not,
   });
+
+  const reranked = rerankResults(
+    searchOutput.results,
+    expandedQuery,
+    parsed.topK,
+    hybridConfig.enabled && hybridConfig.rerank,
+  );
 
   return {
     territorialFilter,
     embedTimeMs,
     searchOutput,
+    finalResults: reranked.results,
+    hybridConfig,
+    expandedQuery,
+    queryExpansion,
+    hybridFilter,
+    rerankDebug: reranked.debug,
+    vectorQueryText,
   };
 }
 
@@ -521,21 +1062,42 @@ export async function registerRagRoutes(
     }
 
     try {
-      const execution = await runSearchExecution(parsed, dependencies);
+      const execution = await runSearchExecution(parsed, dependencies, {
+        warn: (payload, message) => request.log.warn(payload, message),
+      });
 
-      return reply.send({
+      const response: Record<string, unknown> = {
         query: parsed.query,
         asOf: parsed.asOf.toISOString(),
         mode: parsed.mode,
         filters: buildFiltersResponse(parsed, execution.territorialFilter),
-        results: execution.searchOutput.results.map(mapHitToSearchResult),
+        results: execution.finalResults.map(mapHitToSearchResult),
         stats: {
           topK: parsed.topK,
-          returned: execution.searchOutput.results.length,
+          returned: execution.finalResults.length,
+          retrievedCandidates: execution.searchOutput.results.length,
           qdrantTimeMs: execution.searchOutput.qdrantTimeMs,
           embedTimeMs: execution.embedTimeMs,
+          queryExpansionTimeMs: execution.queryExpansion.timeMs,
+          queryExpansionUsedModel: execution.queryExpansion.usedModel,
+          rerankApplied: execution.hybridConfig.enabled && execution.hybridConfig.rerank,
         },
-      });
+      };
+
+      if (execution.hybridConfig.debugMode) {
+        response.debug = {
+          query: {
+            original: parsed.query,
+            vectorQueryText: execution.vectorQueryText,
+            expanded: execution.expandedQuery,
+            expansionError: execution.queryExpansion.error,
+            filters_applied: execution.hybridFilter,
+          },
+          results: execution.rerankDebug,
+        };
+      }
+
+      return reply.send(response);
     } catch (error) {
       request.log.error({ err: error }, "rag-search failed");
       return reply.status(500).send({
@@ -564,21 +1126,23 @@ export async function registerRagRoutes(
     }
 
     try {
-      const execution = await runSearchExecution(parsed, dependencies);
+      const execution = await runSearchExecution(parsed, dependencies, {
+        warn: (payload, message) => request.log.warn(payload, message),
+      });
       const answerTopUnidades = Math.max(1, dependencies.answerTopUnidades ?? DEFAULT_ANSWER_TOP_UNIDADES);
       const answerMaxUnidadChars = Math.max(
         500,
         dependencies.answerMaxUnidadChars ?? DEFAULT_ANSWER_MAX_UNIDAD_CHARS,
       );
 
-      const topUnidadIds = collectTopUnidadIds(execution.searchOutput.results, answerTopUnidades);
+      const topUnidadIds = collectTopUnidadIds(execution.finalResults, answerTopUnidades);
       const hydratedUnidades = await dependencies.unidadStore.getUnidadesByIds(topUnidadIds);
       const eventLikeQuery = looksLikeCurrentEventQuery(parsed.query);
 
       const systemPrompt = buildAnswerSystemPrompt();
       const userPrompt = buildAnswerUserPrompt({
         parsed,
-        hits: execution.searchOutput.results,
+        hits: execution.finalResults,
         hydratedUnidades,
         eventLikeQuery,
         maxUnidadChars: answerMaxUnidadChars,
@@ -607,22 +1171,33 @@ export async function registerRagRoutes(
         mode: parsed.mode,
         filters: buildFiltersResponse(parsed, execution.territorialFilter),
         answer,
-        usedCitations: execution.searchOutput.results.map(mapHitToUsedCitation),
+        usedCitations: execution.finalResults.map(mapHitToUsedCitation),
         stats: {
           topK: parsed.topK,
-          returned: execution.searchOutput.results.length,
+          returned: execution.finalResults.length,
+          retrievedCandidates: execution.searchOutput.results.length,
           qdrantTimeMs: execution.searchOutput.qdrantTimeMs,
           embedTimeMs: execution.embedTimeMs,
+          queryExpansionTimeMs: execution.queryExpansion.timeMs,
+          queryExpansionUsedModel: execution.queryExpansion.usedModel,
           llmTimeMs,
           hydratedUnidades: hydratedUnidades.length,
         },
         debug: {
           llmFallback: llmError !== null,
           llmError,
-          retrieved: execution.searchOutput.results.map((hit) => ({
+          queryExpansion: {
+            expanded: execution.expandedQuery,
+            vectorQueryText: execution.vectorQueryText,
+            error: execution.queryExpansion.error,
+          },
+          hybridFilter: execution.hybridFilter,
+          rerank: execution.rerankDebug,
+          retrieved: execution.finalResults.map((hit) => ({
             id_chunk: hit.idChunk,
             id_unidad: hit.meta.id_unidad,
             score: hit.score,
+            score_vectorial: hit.vectorScore,
             id_norma: hit.meta.id_norma,
             unidad_ref: hit.meta.unidad_ref,
           })),

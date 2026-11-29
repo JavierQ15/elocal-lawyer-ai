@@ -217,6 +217,40 @@ export async function ensureIndexes(db: Db, logger: Logger): Promise<void> {
       { "metadata.territorio.codigo": 1, "metadata.ambito_codigo": 1 },
       { name: "idx_chunks_semanticos_territorio_ambito" },
     ),
+    chunksSemanticosCollection.createIndex(
+      { "metadata_enriched.chunk_id": 1 },
+      {
+        unique: true,
+        sparse: true,
+        name: "uq_chunks_semanticos_metadata_chunk_id",
+      },
+    ),
+    chunksSemanticosCollection.createIndex(
+      { "metadata_enriched.texto_hash": 1 },
+      { sparse: true, name: "idx_chunks_semanticos_metadata_texto_hash" },
+    ),
+    chunksSemanticosCollection.createIndex(
+      { "metadata_enriched.entities.laws": 1 },
+      { sparse: true, name: "idx_chunks_semanticos_metadata_entities_laws" },
+    ),
+    chunksSemanticosCollection.createIndex(
+      { "metadata_enriched.entities.boe_ids": 1 },
+      {
+        sparse: true,
+        name: "idx_chunks_semanticos_metadata_entities_boe_ids",
+      },
+    ),
+    chunksSemanticosCollection.createIndex(
+      { "metadata_enriched.scope_tags": 1 },
+      { sparse: true, name: "idx_chunks_semanticos_metadata_scope_tags" },
+    ),
+    chunksSemanticosCollection.createIndex(
+      { "metadata_enriched.relevance_score": 1 },
+      {
+        sparse: true,
+        name: "idx_chunks_semanticos_metadata_relevance_score",
+      },
+    ),
 
     territoriosCollection.createIndex(
       { codigo: 1 },

@@ -6,7 +6,12 @@ import type { ChunkSemanticoDoc, UnidadDoc } from "@boe/core/semantic/contracts"
 import { buildSemanticChunkId } from "@boe/core/utils/ids";
 import { deterministicId } from "@boe/core/utils/hash";
 import { normalizeCliDateToBoe, parseBoeDate } from "@boe/core/parsers/dates";
+import { getOllamaBaseUrlsFromEnv } from "@boe/core/llm/endpoints";
 import { splitTextIntoChunks } from "@boe/core/utils/ragText";
+import {
+  computeEnrichedMetadata,
+  type MetadataEnrichedDoc,
+} from "../metadata/enrich";
 
 export interface BuildChunksOptions {
   from?: string;
@@ -30,6 +35,10 @@ interface BuildChunksStats {
   chunksExisting: number;
   chunksWithVigenciaHasta: number;
   staleChunksDeleted: number;
+  metadataCacheHits: number;
+  metadataExtracted: number;
+  metadataFallback: number;
+  metadataSkippedDryRun: number;
 }
 
 const CHUNK_SPACES_RE = /[ \t]+/g;
@@ -43,6 +52,36 @@ function parseOptionalInt(value: string): number {
     throw new Error(`Invalid integer value: ${value}`);
   }
   return parsed;
+}
+
+function resolveSemanticConcurrency(explicit: number | undefined, baseConcurrency: number): number {
+  if (typeof explicit === "number" && explicit > 0) {
+    return explicit;
+  }
+
+  const endpointCount = Math.max(1, getOllamaBaseUrlsFromEnv().length);
+  return Math.max(1, baseConcurrency * endpointCount);
+}
+
+function updateMetadataStats(
+  stats: BuildChunksStats,
+  status: "cache_hit" | "extracted" | "fallback" | "skipped_dry_run",
+): void {
+  if (status === "cache_hit") {
+    stats.metadataCacheHits += 1;
+    return;
+  }
+  if (status === "extracted") {
+    stats.metadataExtracted += 1;
+    return;
+  }
+  if (status === "fallback") {
+    stats.metadataFallback += 1;
+    return;
+  }
+  if (status === "skipped_dry_run") {
+    stats.metadataSkippedDryRun += 1;
+  }
 }
 
 function toDayStart(date: Date): Date {
@@ -185,6 +224,10 @@ export async function runBuildChunks(
     chunksExisting: 0,
     chunksWithVigenciaHasta: 0,
     staleChunksDeleted: 0,
+    metadataCacheHits: 0,
+    metadataExtracted: 0,
+    metadataFallback: 0,
+    metadataSkippedDryRun: 0,
   };
 
   const fromBoe = normalizeCliDateToBoe(options.from);
@@ -225,7 +268,9 @@ export async function runBuildChunks(
   }
 
   const unidades = await unidadesCollection.find(query).toArray();
-  const limiter = pLimit(options.concurrency ?? services.config.requestConcurrency);
+  const limiter = pLimit(
+    resolveSemanticConcurrency(options.concurrency, services.config.requestConcurrency),
+  );
 
   await Promise.all(
     unidades.map((unidad) =>
@@ -280,6 +325,33 @@ export async function runBuildChunks(
             keptChunkIds.push(chunkId);
             stats.chunksWithVigenciaHasta += 1;
 
+            let metadataEnrichedDoc: MetadataEnrichedDoc | null = null;
+            if (services.dryRun) {
+              updateMetadataStats(stats, "skipped_dry_run");
+            } else {
+              const existingMetadata = await chunksCollection.findOne(
+                { _id: chunkId },
+                { projection: { "metadata_enriched.texto_hash": 1 } },
+              );
+
+              if (existingMetadata?.metadata_enriched?.texto_hash === chunkTextHash) {
+                updateMetadataStats(stats, "cache_hit");
+              } else {
+                const computedMetadata = await computeEnrichedMetadata(
+                  {
+                    chunk_id: chunkId,
+                    texto: chunkText,
+                  },
+                  services.logger,
+                );
+                metadataEnrichedDoc = computedMetadata.metadata;
+                updateMetadataStats(
+                  stats,
+                  metadataEnrichedDoc.quality.passed ? "extracted" : "fallback",
+                );
+              }
+            }
+
             if (services.dryRun) {
               const exists = await chunksCollection.countDocuments({ _id: chunkId }, { limit: 1 });
               if (exists > 0) {
@@ -290,36 +362,53 @@ export async function runBuildChunks(
               continue;
             }
 
+            const setPayload: {
+              id_unidad: string;
+              id_norma: string;
+              chunk_index: number;
+              texto: string;
+              texto_hash: string;
+              chunking_hash: string;
+              chunking: ChunkSemanticoDoc["chunking"];
+              metadata: ChunkSemanticoDoc["metadata"];
+              metadata_enriched?: ChunkSemanticoDoc["metadata_enriched"];
+              last_seen_at: Date;
+            } = {
+              id_unidad: unidad.id_unidad,
+              id_norma: unidad.id_norma,
+              chunk_index: chunkIndex,
+              texto: chunkText,
+              texto_hash: chunkTextHash,
+              chunking_hash: chunkingHash,
+              chunking,
+              metadata: {
+                id_norma: unidad.id_norma,
+                unidad_tipo: unidad.unidad_tipo,
+                unidad_ref: unidad.unidad_ref,
+                titulo: unidad.titulo,
+                ambito_texto: unidad.metadata.ambito_texto,
+                ambito_codigo: unidad.metadata.ambito_codigo,
+                rango_texto: unidad.metadata.rango_texto,
+                territorio: unidad.metadata.territorio,
+                departamento_codigo: unidad.metadata.departamento_codigo,
+                departamento_texto: unidad.metadata.departamento_texto,
+                fecha_vigencia_desde: unidad.fecha_vigencia_desde,
+                fecha_vigencia_hasta: unidad.fecha_vigencia_hasta ?? null,
+                url_html_consolidada: unidad.metadata.url_html_consolidada,
+                url_eli: unidad.metadata.url_eli,
+                tags: unidad.metadata.tags,
+              },
+              last_seen_at: now,
+            };
+
+            if (metadataEnrichedDoc) {
+              setPayload.metadata_enriched = metadataEnrichedDoc;
+            }
+
             const result = await chunksCollection.updateOne(
               { _id: chunkId },
               {
-                $set: {
-                  id_unidad: unidad.id_unidad,
-                  id_norma: unidad.id_norma,
-                  chunk_index: chunkIndex,
-                  texto: chunkText,
-                  texto_hash: chunkTextHash,
-                  chunking_hash: chunkingHash,
-                  chunking,
-                  metadata: {
-                    id_norma: unidad.id_norma,
-                    unidad_tipo: unidad.unidad_tipo,
-                    unidad_ref: unidad.unidad_ref,
-                    titulo: unidad.titulo,
-                    ambito_texto: unidad.metadata.ambito_texto,
-                    ambito_codigo: unidad.metadata.ambito_codigo,
-                    rango_texto: unidad.metadata.rango_texto,
-                    territorio: unidad.metadata.territorio,
-                    departamento_codigo: unidad.metadata.departamento_codigo,
-                    departamento_texto: unidad.metadata.departamento_texto,
-                    fecha_vigencia_desde: unidad.fecha_vigencia_desde,
-                    fecha_vigencia_hasta: unidad.fecha_vigencia_hasta ?? null,
-                    url_html_consolidada: unidad.metadata.url_html_consolidada,
-                    url_eli: unidad.metadata.url_eli,
-                    tags: unidad.metadata.tags,
-                  },
-                  last_seen_at: now,
-                },
+                $set: setPayload,
                 $setOnInsert: {
                   created_at: now,
                 },
@@ -332,6 +421,7 @@ export async function runBuildChunks(
             } else {
               stats.chunksExisting += 1;
             }
+
           }
 
           if (!services.dryRun) {
@@ -370,7 +460,11 @@ export async function runBuildChunks(
 
   const hasVigenciaHastaInGenerated = stats.generatedChunks === stats.chunksWithVigenciaHasta;
   services.logger.info(
-    { stats, chunking, hasVigenciaHastaInGenerated },
+    {
+      stats,
+      chunking,
+      hasVigenciaHastaInGenerated,
+    },
     "build-chunks completed",
   );
   return stats;

@@ -1,4 +1,4 @@
-﻿import "dotenv/config";
+import "@boe/core/env/bootstrap";
 import { Worker } from "bullmq";
 import {
   JOB_NAMES,
@@ -17,8 +17,14 @@ import { closePipelineServices, createPipelineServices } from "../services";
 function normalizeBaseSeedOptions<T extends BackfillSeedJobData | ResumeSeedJobData>(data: T): T {
   const fallbackBatchSize = parsePositiveInt(process.env.PIPELINE_SEED_BATCH_SIZE, 200);
   const fallbackSync = parsePositiveInt(process.env.PIPELINE_CONCURRENCY_SYNC, 4);
-  const fallbackBuild = parsePositiveInt(process.env.PIPELINE_CONCURRENCY_BUILD, 4);
-  const fallbackIndex = parsePositiveInt(process.env.PIPELINE_CONCURRENCY_INDEX, 2);
+  const fallbackBuild = parsePositiveInt(
+    process.env.SEMANTIC_CONCURRENCY,
+    parsePositiveInt(process.env.PIPELINE_CONCURRENCY_BUILD, 4),
+  );
+  const fallbackIndex = parsePositiveInt(
+    process.env.EMBEDDING_CONCURRENCY,
+    parsePositiveInt(process.env.PIPELINE_CONCURRENCY_INDEX, 2),
+  );
 
   return {
     ...data,
@@ -58,6 +64,7 @@ async function main(): Promise<void> {
         return runBackfillSeed(
           services,
           {
+            connection,
             flowProducer,
             queues,
           },
@@ -70,6 +77,7 @@ async function main(): Promise<void> {
         return runResumeSeed(
           services,
           {
+            connection,
             flowProducer,
             queues,
           },
@@ -152,3 +160,4 @@ main().catch((error) => {
   console.error(message);
   process.exitCode = 1;
 });
+

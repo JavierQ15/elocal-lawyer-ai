@@ -1,4 +1,4 @@
-import "dotenv/config";
+import "@boe/core/env/bootstrap";
 import { Command } from "commander";
 import { loadConfig } from "@boe/core/config";
 import { createLogger } from "@boe/core/logger";
@@ -7,6 +7,7 @@ import { BoeClient } from "@boe/core/client/boeClient";
 import { FsStore } from "@boe/core/storage/fsStore";
 import { registerBuildUnidadesCommand, runBuildUnidades } from "./commands/buildUnidades";
 import { registerBuildChunksCommand, runBuildChunks } from "./commands/buildChunks";
+import { registerEnrichChunksCommand } from "./commands/enrichChunks";
 import { registerRagCheckCommand } from "./commands/ragCheck";
 import type { AppServices } from "./services";
 
@@ -47,6 +48,7 @@ async function main(): Promise<void> {
 
   registerBuildUnidadesCommand(program, getServices);
   registerBuildChunksCommand(program, getServices);
+  registerEnrichChunksCommand(program, getServices);
   registerRagCheckCommand(program, getServices);
 
   program
@@ -90,4 +92,5 @@ main().catch((error) => {
   console.error(message);
   process.exitCode = 1;
 });
+
 

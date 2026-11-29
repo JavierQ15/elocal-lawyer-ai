@@ -1,4 +1,4 @@
-﻿import "dotenv/config";
+import "@boe/core/env/bootstrap";
 import { Worker } from "bullmq";
 import {
   JOB_NAMES,
@@ -154,3 +154,4 @@ main().catch((error) => {
   console.error(message);
   process.exitCode = 1;
 });
+

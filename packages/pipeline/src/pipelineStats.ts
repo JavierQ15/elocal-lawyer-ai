@@ -1,6 +1,8 @@
-﻿import type { Queue } from "bullmq";
+import type { Queue } from "bullmq";
 import type { Db } from "mongodb";
+import type IORedis from "ioredis";
 import type { SyncStateDoc } from "@boe/core/db/repositories";
+import { readGpuModeMetrics, readGpuModeState } from "./gpuMode";
 
 export interface QueueSnapshot {
   waiting: number;
@@ -20,6 +22,15 @@ export interface StageThroughput {
 export interface PipelineStatsSnapshot {
   generated_at: string;
   window_minutes: number;
+  gpu_mode: {
+    mode: "semantic" | "embedding";
+    mode_epoch: number;
+    updated_at: string;
+    loaded_model: string | null;
+    blocked_by_mode_total: number;
+    blocked_by_mode_semantic: number;
+    blocked_by_mode_embedding: number;
+  };
   status: {
     pending: number;
     running: number;
@@ -64,6 +75,7 @@ async function readQueueSnapshot(queue: Queue): Promise<QueueSnapshot> {
 
 export async function collectPipelineStats(args: {
   db: Db;
+  redis: IORedis;
   queues: {
     sync: Queue;
     build: Queue;
@@ -89,6 +101,8 @@ export async function collectPipelineStats(args: {
     buildQueue,
     indexQueue,
     orchestratorQueue,
+    modeState,
+    modeMetrics,
   ] = await Promise.all([
     syncStateCollection.countDocuments({ status: "pending" }),
     syncStateCollection.countDocuments({ status: "running" }),
@@ -114,6 +128,8 @@ export async function collectPipelineStats(args: {
     readQueueSnapshot(args.queues.build),
     readQueueSnapshot(args.queues.index),
     readQueueSnapshot(args.queues.orchestrator),
+    readGpuModeState(args.redis),
+    readGpuModeMetrics(args.redis),
   ]);
 
   const perMinute = (value: number): number => {
@@ -123,6 +139,15 @@ export async function collectPipelineStats(args: {
   return {
     generated_at: new Date().toISOString(),
     window_minutes: windowMinutes,
+    gpu_mode: {
+      mode: modeState.gpu_mode,
+      mode_epoch: modeState.mode_epoch,
+      updated_at: modeState.updated_at,
+      loaded_model: modeState.loaded_model,
+      blocked_by_mode_total: modeMetrics.blocked_by_mode_total,
+      blocked_by_mode_semantic: modeMetrics.blocked_by_mode_semantic,
+      blocked_by_mode_embedding: modeMetrics.blocked_by_mode_embedding,
+    },
     status: {
       pending,
       running,

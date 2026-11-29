@@ -1,4 +1,4 @@
-import "dotenv/config";
+import "@boe/core/env/bootstrap";
 import { Command } from "commander";
 import { loadConfig } from "@boe/core/config";
 import { createLogger } from "@boe/core/logger";
@@ -63,4 +63,5 @@ main().catch((error) => {
   console.error(message);
   process.exitCode = 1;
 });
+
 

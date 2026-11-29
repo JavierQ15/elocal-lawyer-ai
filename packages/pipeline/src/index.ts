@@ -1,4 +1,4 @@
-﻿import "dotenv/config";
+import "@boe/core/env/bootstrap";
 import { Command } from "commander";
 import { QueueEvents } from "bullmq";
 import {
@@ -35,10 +35,27 @@ interface SeedCliOptions {
   concurrencyBuild?: number;
   concurrencyIndex?: number;
   query?: string;
+  normaId?: string[];
   forceResetStages?: boolean;
   wait?: boolean;
   waitTimeoutMs?: number;
   inline?: boolean;
+}
+
+function normalizeNormaIds(values: string[] | undefined): string[] | undefined {
+  if (!Array.isArray(values)) {
+    return undefined;
+  }
+
+  const normalized = values
+    .map((value) => value.trim())
+    .filter((value) => value.length > 0);
+
+  if (normalized.length === 0) {
+    return undefined;
+  }
+
+  return [...new Set(normalized)];
 }
 
 function toBackfillPayload(options: SeedCliOptions): BackfillSeedJobData {
@@ -47,13 +64,22 @@ function toBackfillPayload(options: SeedCliOptions): BackfillSeedJobData {
     to: options.to,
     limit: options.limit,
     query: options.query,
+    normaId: normalizeNormaIds(options.normaId),
     batchSize: options.batchSize ?? parsePositiveInt(process.env.PIPELINE_SEED_BATCH_SIZE, 200),
     concurrencySync:
       options.concurrencySync ?? parsePositiveInt(process.env.PIPELINE_CONCURRENCY_SYNC, 4),
     concurrencyBuild:
-      options.concurrencyBuild ?? parsePositiveInt(process.env.PIPELINE_CONCURRENCY_BUILD, 4),
+      options.concurrencyBuild ??
+      parsePositiveInt(
+        process.env.SEMANTIC_CONCURRENCY,
+        parsePositiveInt(process.env.PIPELINE_CONCURRENCY_BUILD, 4),
+      ),
     concurrencyIndex:
-      options.concurrencyIndex ?? parsePositiveInt(process.env.PIPELINE_CONCURRENCY_INDEX, 2),
+      options.concurrencyIndex ??
+      parsePositiveInt(
+        process.env.EMBEDDING_CONCURRENCY,
+        parsePositiveInt(process.env.PIPELINE_CONCURRENCY_INDEX, 2),
+      ),
     forceResetStages: options.forceResetStages !== false,
   };
 }
@@ -65,9 +91,17 @@ function toResumePayload(options: SeedCliOptions): ResumeSeedJobData {
     concurrencySync:
       options.concurrencySync ?? parsePositiveInt(process.env.PIPELINE_CONCURRENCY_SYNC, 4),
     concurrencyBuild:
-      options.concurrencyBuild ?? parsePositiveInt(process.env.PIPELINE_CONCURRENCY_BUILD, 4),
+      options.concurrencyBuild ??
+      parsePositiveInt(
+        process.env.SEMANTIC_CONCURRENCY,
+        parsePositiveInt(process.env.PIPELINE_CONCURRENCY_BUILD, 4),
+      ),
     concurrencyIndex:
-      options.concurrencyIndex ?? parsePositiveInt(process.env.PIPELINE_CONCURRENCY_INDEX, 2),
+      options.concurrencyIndex ??
+      parsePositiveInt(
+        process.env.EMBEDDING_CONCURRENCY,
+        parsePositiveInt(process.env.PIPELINE_CONCURRENCY_INDEX, 2),
+      ),
   };
 }
 
@@ -120,6 +154,7 @@ async function runBackfillInline(payload: BackfillSeedJobData, verbose: boolean)
     const result = await runBackfillSeed(
       services,
       {
+        connection,
         flowProducer,
         queues,
       },
@@ -145,6 +180,7 @@ async function runResumeInline(payload: ResumeSeedJobData, verbose: boolean): Pr
     const result = await runResumeSeed(
       services,
       {
+        connection,
         flowProducer,
         queues,
       },
@@ -168,6 +204,7 @@ async function runStats(windowMinutes: number, verbose: boolean): Promise<void> 
   try {
     const snapshot = await collectPipelineStats({
       db: services.mongo.db,
+      redis: connection,
       queues,
       windowMinutes,
     });
@@ -210,7 +247,7 @@ async function main(): Promise<void> {
 
   program
     .command("backfill")
-    .description("Descubre normas y encola flow sync->build->index")
+    .description("Descubre normas (o usa --norma-id) y encola flow sync->build->index")
     .option("--from <date>", "Fecha inicio (YYYY-MM-DD) sobre fecha_actualizacion")
     .option("--to <date>", "Fecha fin (YYYY-MM-DD) sobre fecha_actualizacion")
     .option("--limit <number>", "Limite de normas", parseOptionalInt)
@@ -218,6 +255,7 @@ async function main(): Promise<void> {
     .option("--concurrency-sync <number>", "Capacidad de cola sync", parseOptionalInt)
     .option("--concurrency-build <number>", "Capacidad de cola build", parseOptionalInt)
     .option("--concurrency-index <number>", "Capacidad de cola index", parseOptionalInt)
+    .option("--norma-id <ids...>", "Lista explicita de id_norma para encolar")
     .option("--query <json>", "Parametro query del API BOE")
     .option("--no-force-reset-stages", "No reinicia stages antes de encolar")
     .option("--wait", "Espera a que finalice el job de orquestador")
@@ -289,3 +327,4 @@ main().catch((error) => {
   console.error(message);
   process.exitCode = 1;
 });
+
