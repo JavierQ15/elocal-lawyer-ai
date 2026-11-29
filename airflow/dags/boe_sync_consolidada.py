@@ -13,7 +13,8 @@ Performance:
 """
 from datetime import datetime, timedelta
 from airflow import DAG
-from airflow.operators.python import PythonOperator
+from airflow.operators.python import PythonOperator, ShortCircuitOperator
+from airflow.operators.trigger_dagrun import TriggerDagRunOperator
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 from airflow.utils.task_group import TaskGroup
 import sys
@@ -508,8 +509,38 @@ def sync_bloques_batch(**context):
                 logger.error(f"ALL bloques failed for norma {id_norma}. ")
                 logger.error(f"This norma may require HTML scraping or may not have block-level API access.")
                 logger.error(f"Consider using url_html_consolidada for this norma.")
-    
+
+    # Publish metrics for downstream trigger decisions.
+    context['task_instance'].xcom_push(key='new_fragmentos_count', value=new_fragmentos_count)
+    context['task_instance'].xcom_push(key='processed_bloques_count', value=processed_count)
+    context['task_instance'].xcom_push(key='failed_bloques_count', value=failed_bloques_count)
+
     return processed_count
+
+
+def should_trigger_rag_reindex(**context) -> bool:
+    """
+    Trigger RAG reindex only when new fragmentos were created.
+    """
+    import logging
+    logger = logging.getLogger(__name__)
+
+    new_fragmentos_count = context['task_instance'].xcom_pull(
+        task_ids='sync_bloques_batch',
+        key='new_fragmentos_count'
+    )
+
+    new_fragmentos_count = int(new_fragmentos_count or 0)
+
+    if new_fragmentos_count > 0:
+        logger.info(
+            "Triggering rag_embed_and_index because %s new fragmentos were created",
+            new_fragmentos_count,
+        )
+        return True
+
+    logger.info("Skipping rag_embed_and_index trigger because no new fragmentos were created")
+    return False
 
 
 # Define el DAG
@@ -541,6 +572,19 @@ with DAG(
         python_callable=sync_bloques_batch,
         provide_context=True,
     )
+
+    task_should_trigger_rag = ShortCircuitOperator(
+        task_id='should_trigger_rag_reindex',
+        python_callable=should_trigger_rag_reindex,
+        provide_context=True,
+    )
+
+    task_trigger_rag = TriggerDagRunOperator(
+        task_id='trigger_rag_embed_and_index',
+        trigger_dag_id='rag_embed_and_index',
+        wait_for_completion=False,
+        reset_dag_run=False,
+    )
     
     # Definir flujo
-    task_discover >> task_sync_indices >> task_sync_bloques
+    task_discover >> task_sync_indices >> task_sync_bloques >> task_should_trigger_rag >> task_trigger_rag

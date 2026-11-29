@@ -1,4 +1,4 @@
-"""
+﻿"""
 FastAPI RAG service for BOE legislation queries.
 """
 from fastapi import FastAPI, HTTPException, Query
@@ -125,31 +125,114 @@ async def health_check():
 @app.post("/query", response_model=QueryResponse, tags=["RAG"])
 async def query_legislation(request: QueryRequest):
     """
-    Query BOE legislation using RAG.
-    
-    Supports two modes:
-    - vigente: Query current legislation
-    - historico: Query historical legislation as of a specific date
-    
-    1. Generates embedding for the question
-    2. Searches for relevant fragments in Qdrant (vigente or historico collection)
-    3. Retrieves full context from PostgreSQL by id_fragmento
-    4. Generates answer using Ollama LLM with proper citations
+    Query BOE legislation using complete RAG pipeline.
+
+    Pipeline stages:
+    1. Validate request and parse dates
+    2. Call rag_search() with full pipeline (dedup + context + rerank)
+    3. Convert results to API format
+    4. Generate LLM response with formatted context
+    5. Return structured response
     """
     from datetime import datetime
-    from embeddings import generate_embedding, search_vigente, search_historico
-    
+    import sys
+
     try:
-        # Validate mode
-        if request.mode not in ['vigente', 'historico']:
-            raise HTTPException(status_code=400, detail="Invalid mode. Must be 'vigente' or 'historico'")
+        # Add Airflow dags path to Python path.
+        airflow_dags_path = os.getenv('AIRFLOW_DAGS_PATH', '/opt/airflow/dags')
+        if airflow_dags_path not in sys.path:
+            sys.path.insert(0, airflow_dags_path)
+
+        # Qdrant compatibility shim: rag_search uses Range for date fields.
+        # Newer qdrant-client versions validate float in Range and datetime in DatetimeRange.
+        try:
+            import qdrant_client.models as qdrant_models
+            if hasattr(qdrant_models, 'DatetimeRange'):
+                qdrant_models.Range = qdrant_models.DatetimeRange
+        except Exception:
+            # Let rag_search import fail naturally if qdrant is unavailable.
+            pass
+
+        # Import RAG pipeline.
+        try:
+            import utils.rag_search as rag_search_module
+        except ImportError as e:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to import rag_search module. Check AIRFLOW_DAGS_PATH env var. Error: {e}"
+            )
         
-        # Validate as_of_date for historico mode
+        # Compatibility shim for historical search filters with newer qdrant-client.
+        # Keeps rag_search.py untouched and patches behavior at API runtime.
+        if not getattr(rag_search_module, "_historico_compat_patched", False):
+            def _search_historico_with_text_compat(query_embedding, as_of_date, limit=5, pg_hook=None):
+                client = rag_search_module.get_qdrant_client()
+                fetch_limit = max(limit * 10, 50)
+                as_of_iso = as_of_date.isoformat()
+
+                rag_search_module.logger.info(
+                    "Searching historico collection (compat mode) as_of_date=%s limit=%s fetch_limit=%s",
+                    as_of_iso,
+                    limit,
+                    fetch_limit,
+                )
+
+                try:
+                    search_result = client.search(
+                        collection_name=rag_search_module.QDRANT_COLLECTION_HIST,
+                        query_vector=query_embedding,
+                        limit=fetch_limit,
+                    )
+                except Exception as exc:
+                    rag_search_module.logger.error(
+                        "Qdrant search failed for historico collection: %s",
+                        exc,
+                        exc_info=True,
+                    )
+                    raise RuntimeError(f"Failed searching historico collection: {exc}") from exc
+
+                filtered_points = []
+                for point in search_result:
+                    payload = rag_search_module._extract_result_payload(point)
+                    vig_desde = payload.get("vigencia_desde")
+                    vig_hasta = payload.get("vigencia_hasta")
+
+                    if vig_desde and str(vig_desde) > as_of_iso:
+                        continue
+                    if vig_hasta and str(vig_hasta) < as_of_iso:
+                        continue
+
+                    filtered_points.append(point)
+                    if len(filtered_points) >= limit:
+                        break
+
+                base_results = rag_search_module._build_base_results(filtered_points)
+                rag_search_module.logger.info("Qdrant historico results (filtered): %s", len(base_results))
+                hydrated = rag_search_module._hydrate_results_with_text(base_results, pg_hook=pg_hook)
+                rag_search_module.logger.info(
+                    "Hydrated historico results with PostgreSQL text: %s",
+                    len(hydrated),
+                )
+                return hydrated
+
+            rag_search_module.search_historico_with_text = _search_historico_with_text_compat
+            rag_search_module._historico_compat_patched = True
+
+        rag_search_pipeline = rag_search_module.rag_search
+
+        # Validate mode.
+        if request.mode not in ['vigente', 'historico']:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid mode. Must be 'vigente' or 'historico'"
+            )
+
+        # Parse and validate as_of_date for historico mode.
         as_of_date = None
         if request.mode == 'historico':
             if not request.as_of_date:
                 raise HTTPException(
-                    status_code=400, 
+                    status_code=400,
                     detail="as_of_date is required for historico mode (format: YYYY-MM-DD)"
                 )
             try:
@@ -159,125 +242,86 @@ async def query_legislation(request: QueryRequest):
                     status_code=400,
                     detail="Invalid as_of_date format. Use YYYY-MM-DD"
                 )
-        
-        # Generate embedding for the query
-        query_embedding = generate_embedding(request.question)
-        
-        # Search in appropriate collection
-        if request.mode == 'vigente':
-            search_results = search_vigente(query_embedding, limit=request.max_results)
-        else:
-            search_results = search_historico(query_embedding, as_of_date, limit=request.max_results)
-        
-        if not search_results:
-            # No hay evidencia suficiente
+
+        # Execute full RAG pipeline.
+        rag_result = rag_search_pipeline(
+            query=request.question,
+            collection=request.mode,
+            as_of_date=as_of_date,
+            top_k=request.max_results,
+            expand_context_enabled=True,
+            rerank_enabled=True,
+            deduplicate_enabled=True,
+            context_window=1,
+            max_per_norma=3,
+            pg_hook=None
+        )
+
+        # Handle empty results.
+        if not rag_result['results']:
             return QueryResponse(
                 answer="No consta en el contexto proporcionado. No se encontró legislación relevante para su consulta.",
                 sources=[],
                 query=request.question
             )
-        
-        # Retrieve full fragmento information from PostgreSQL
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        
-        sources = []
-        context_texts = []
-        
-        for result in search_results:
-            id_fragmento = result.payload.get('id_fragmento')
-            
-            # Recuperar texto desde Postgres (no desde payload de Qdrant)
-            cursor.execute("""
-                SELECT 
-                    bf.id_fragmento,
-                    bf.texto_normalizado,
-                    bf.articulo_ref,
-                    bv.id_norma,
-                    bv.id_bloque,
-                    bv.fecha_vigencia_desde,
-                    bv.vigencia_hasta,
-                    bb.titulo_bloque,
-                    bn.url_html_consolidada,
-                    bb.url_bloque,
-                    bn.titulo as norma_titulo
-                FROM boe_fragmento bf
-                JOIN boe_version bv ON bf.id_version = bv.id_version
-                JOIN boe_bloque bb ON bv.id_norma = bb.id_norma AND bv.id_bloque = bb.id_bloque
-                JOIN boe_norma bn ON bv.id_norma = bn.id_norma
-                WHERE bf.id_fragmento = %s
-            """, (id_fragmento,))
-            
-            row = cursor.fetchone()
-            if row:
-                (frag_id, texto, articulo_ref, id_norma, id_bloque, 
-                 vigencia_desde, vigencia_hasta, titulo_bloque, 
-                 url_html, url_bloque, norma_titulo) = row
-                
-                sources.append(DocumentResult(
-                    id_fragmento=frag_id,
-                    id_norma=id_norma,
-                    id_bloque=id_bloque,
-                    titulo_bloque=titulo_bloque,
-                    articulo_ref=articulo_ref,
-                    chunk_text=texto,
-                    score=result.score,
-                    vigencia_desde=vigencia_desde.isoformat() if vigencia_desde else None,
-                    vigencia_hasta=vigencia_hasta.isoformat() if vigencia_hasta else None,
-                    url_html_consolidada=url_html,
-                    url_bloque=url_bloque
-                ))
-                
-                # Preparar contexto con citas
-                context_piece = f"""
-Fuente: {norma_titulo}
-Bloque: {titulo_bloque or id_bloque}
-{f'Artículo: {articulo_ref}' if articulo_ref else ''}
-Vigencia: desde {vigencia_desde} {f'hasta {vigencia_hasta}' if vigencia_hasta else '(vigente)'}
-URL: {url_html or url_bloque}
 
-Contenido:
-{texto}
-"""
-                context_texts.append(context_piece)
-        
-        cursor.close()
-        conn.close()
-        
-        if not sources:
-            return QueryResponse(
-                answer="No consta en el contexto proporcionado. No se pudo recuperar la información de las fuentes.",
-                sources=[],
-                query=request.question
-            )
-        
-        # Generate response using LLM
-        context = "\n\n---\n\n".join(context_texts)
-        
-        # Añadir instrucción explícita sobre citas
-        system_prompt = f"""Eres un asistente especializado en legislación española del BOE.
+        # Convert pipeline results to API response format.
+        sources = []
+        for result in rag_result['results']:
+            metadata = result.get('metadata', {}) or {}
+            score = result.get('rerank_score', result.get('score', 0.0))
+
+            sources.append(DocumentResult(
+                id_fragmento=result.get('id_fragmento', ''),
+                id_norma=metadata.get('id_norma', ''),
+                id_bloque=metadata.get('id_bloque'),
+                titulo_bloque=metadata.get('titulo_bloque'),
+                articulo_ref=result.get('articulo_ref'),
+                chunk_text=result.get('texto', ''),
+                score=float(score),
+                vigencia_desde=metadata.get('vigencia_desde'),
+                vigencia_hasta=metadata.get('vigencia_hasta'),
+                url_html_consolidada=metadata.get('url_html_consolidada'),
+                url_bloque=metadata.get('url_bloque')
+            ))
+
+        # Use pre-formatted context from rag_search pipeline.
+        context = rag_result['context']
+
+        system_prompt = """Eres un asistente especializado en legislación española del BOE.
 Responde la pregunta basándote ÚNICAMENTE en el contexto proporcionado.
 Si la información no está en el contexto, responde: "No consta en el contexto proporcionado."
 IMPORTANTE: Cita siempre las fuentes específicas (norma, artículo, fecha de vigencia) al responder."""
-        
+
         answer = generate_response(
             question=request.question,
             context=context,
             temperature=request.temperature,
             system_prompt=system_prompt
         )
-        
+
         return QueryResponse(
             answer=answer,
             sources=sources,
             query=request.question
         )
-        
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error processing query: {str(e)}")
 
+    except HTTPException:
+        # Re-raise HTTP exceptions as-is.
+        raise
+    except ImportError as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Module import error: {str(e)}. Check AIRFLOW_DAGS_PATH configuration."
+        )
+    except Exception as e:
+        import logging
+        logger = logging.getLogger(__name__)
+        logger.error(f"Error processing query: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Error processing query: {str(e)}"
+        )
 
 @app.get("/documents", tags=["Documents"])
 async def list_documents(
@@ -429,3 +473,5 @@ async def get_statistics():
         
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error retrieving statistics: {str(e)}")
+
+

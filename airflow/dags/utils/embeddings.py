@@ -44,7 +44,7 @@ def detect_embedding_dimension(model: str = OLLAMA_EMBEDDING_MODEL) -> int:
     """
     try:
         # Generar un embedding de prueba para detectar dimensión
-        test_embedding = generate_embeddings("test")
+        test_embedding = generate_embedding("test")
         return len(test_embedding)
     except Exception as e:
         logger.warning(f"Could not detect embedding dimension: {e}. Using default 768")
@@ -114,9 +114,9 @@ def hash_to_uuid(hash_string: str) -> str:
     return f"{uuid_str[:8]}-{uuid_str[8:12]}-{uuid_str[12:16]}-{uuid_str[16:20]}-{uuid_str[20:32]}"
 
 
-def generate_embeddings(text):
+def generate_embedding(text: str) -> List[float]:
     """
-    Generate embeddings for text using Ollama.
+    Generate embedding for text using Ollama.
     
     Args:
         text: Text to embed
@@ -135,11 +135,17 @@ def generate_embeddings(text):
         response.raise_for_status()
         
         result = response.json()
-        return result['embedding']
+        embedding = result['embedding']
+        logger.debug("Generated embedding of dimension %s", len(embedding))
+        return embedding
     except Exception as e:
-        logger.error(f"Error generating embeddings: {e}")
-        # Return a zero vector as fallback
-        return [0.0] * 768
+        logger.error(f"Error generating embeddings: {e}", exc_info=True)
+        raise
+
+
+def generate_embeddings(text):
+    """Legacy function - use generate_embedding instead."""
+    return generate_embedding(text)
 
 
 def upsert_point(

@@ -16,6 +16,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy application code
 COPY app /app
 
+# Path where Airflow DAGs are mounted for shared RAG utilities
+ENV AIRFLOW_DAGS_PATH=/opt/airflow/dags
+
 # Expose port
 EXPOSE 8000
 

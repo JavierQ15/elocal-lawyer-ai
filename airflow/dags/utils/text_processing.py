@@ -116,8 +116,8 @@ def _process_lists(soup):
 
 def chunk_text_by_article_or_size(
     text: str, 
-    target_tokens: int = 600,
-    overlap_tokens: int = 50
+    target_tokens: int = 1000,
+    overlap_tokens: int = 150
 ) -> List[Dict[str, any]]:
     """
     Divide texto en chunks inteligentes:
@@ -127,8 +127,8 @@ def chunk_text_by_article_or_size(
     
     Args:
         text: Texto normalizado a dividir
-        target_tokens: Tokens objetivo por chunk (aprox 600)
-        overlap_tokens: Overlap entre chunks (aprox 50)
+        target_tokens: Tokens objetivo por chunk (aprox 1000)
+        overlap_tokens: Overlap entre chunks (aprox 150)
         
     Returns:
         Lista de dicts con {text, articulo_ref, ordinal}

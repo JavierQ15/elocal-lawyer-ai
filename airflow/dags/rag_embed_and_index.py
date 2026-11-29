@@ -1,6 +1,6 @@
 """
 DAG for generating embeddings and indexing in Qdrant.
-This DAG runs hourly to:
+This DAG is trigger-based (event-driven) to:
 1. Fetch pending fragmentos from pending_embeddings
 2. Generate embeddings using Ollama
 3. Upsert to boe_historico_all collection
@@ -112,6 +112,7 @@ def fetch_and_embed_pending(**context):
                 # Preparar payload (sin texto completo, solo metadatos)
                 payload = {
                     'id_fragmento': id_fragmento,
+                    'texto': texto,
                     'id_norma': id_norma,
                     'id_bloque': id_bloque,
                     'id_version': id_version,
@@ -272,6 +273,7 @@ def refresh_vigente_collection(**context):
             
             payload = {
                 'id_fragmento': id_fragmento,
+                'texto': texto,
                 'id_norma': id_norma,
                 'id_bloque': id_bloque,
                 'id_version': id_version,
@@ -351,7 +353,7 @@ with DAG(
     'rag_embed_and_index',
     default_args=default_args,
     description='Generate embeddings and index in Qdrant (historical + vigente)',
-    schedule_interval='0 * * * *',  # Cada hora
+    schedule_interval=None,  # Triggered by boe_sync_consolidada or manual runs
     start_date=datetime(2024, 1, 1),
     catchup=False,
     max_active_runs=1,

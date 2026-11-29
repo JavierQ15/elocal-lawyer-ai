@@ -6,3 +6,5 @@ pydantic==2.5.3
 pydantic-settings==2.1.0
 requests==2.31.0
 python-multipart==0.0.22
+numpy==1.26.4
+apache-airflow-providers-postgres>=5.0.0
